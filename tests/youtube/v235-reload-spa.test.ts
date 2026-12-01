@@ -870,4 +870,130 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     mainBounded.destroy();
     perfSpy.mockRestore();
   });
+
+  it('stashes YouTube tlang track arriving before primary source track when configLoaded is true, consumes on source load with 0 LLM calls, and clears on video switch', async () => {
+    setHappyUrl('https://www.youtube.com/watch?v=oldStaleVid');
+
+    const playerEl = document.createElement('div');
+    playerEl.id = 'movie_player';
+    playerEl.className = 'html5-video-player';
+    const rightControls = document.createElement('div');
+    rightControls.className = 'ytp-right-controls';
+    const video = createMockVideo({ currentTime: 0.6 });
+    playerEl.append(video, rightControls);
+    document.body.appendChild(playerEl);
+
+    const translateSpy = vi.fn(createMockTranslateFn('付费LLM:'));
+    const isolatedCtrl = createSubtitleIsolatedController({
+      loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {},
+      translateBatch: translateSpy,
+    });
+    await isolatedCtrl.start();
+
+    // 1. Stash a `tlang=zh-Hans` track on `oldStaleVid` (whose source track never arrives), then navigate to `earlyTlangVid`
+    window.postMessage(
+      {
+        source: BRAND.ytBridgeSourceMain,
+        type: 'caption-track-captured',
+        videoId: 'oldStaleVid',
+        langCode: 'en',
+        trackUrl:
+          'https://www.youtube.com/api/timedtext?v=oldStaleVid&lang=en&tlang=zh-Hans&fmt=json3',
+        events: [
+          { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: '旧视频残留翻译' }] },
+        ],
+      } satisfies YoutubeMainBridgeMessage,
+      '*',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Switch page video to `earlyTlangVid` -> cleans up `oldStaleVid` pending tlang
+    setHappyUrl('https://www.youtube.com/watch?v=earlyTlangVid');
+    window.dispatchEvent(new Event('yt-navigate-finish'));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // 2. While `configLoaded === true` and `scheduler` still has 0 cues for `earlyTlangVid`, YouTube delivers an unrelated French `tlang` AND the matching English `tlang` FIRST!
+    window.postMessage(
+      {
+        source: BRAND.ytBridgeSourceMain,
+        type: 'caption-track-captured',
+        videoId: 'earlyTlangVid',
+        langCode: 'zh-Hans',
+        trackUrl:
+          'https://www.youtube.com/api/timedtext?v=earlyTlangVid&lang=fr&vss_id=.fr&tlang=zh-Hans&fmt=json3',
+        events: [
+          { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: '法语轨错误串味译文' }] },
+          { tStartMs: 3000, dDurationMs: 3000, segs: [{ utf8: '法语轨次句错误译文' }] },
+        ],
+      } satisfies YoutubeMainBridgeMessage,
+      '*',
+    );
+    window.postMessage(
+      {
+        source: BRAND.ytBridgeSourceMain,
+        type: 'caption-track-captured',
+        videoId: 'earlyTlangVid',
+        langCode: 'zh-Hans',
+        trackUrl:
+          'https://www.youtube.com/api/timedtext?v=earlyTlangVid&lang=en&tlang=zh-Hans&fmt=json3',
+        events: [
+          { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: '原生抢跑首句译文' }] },
+          { tStartMs: 3000, dDurationMs: 3000, segs: [{ utf8: '原生抢跑次句译文' }] },
+        ],
+      } satisfies YoutubeMainBridgeMessage,
+      '*',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    expect(isolatedCtrl.getCues()).toHaveLength(0);
+
+    // 3. Primary English source track arrives AFTER `tlang` -> immediately consumes stashed `tlang` BEFORE `scheduler.loadCues` pumps!
+    window.postMessage(
+      {
+        source: BRAND.ytBridgeSourceMain,
+        type: 'caption-track-captured',
+        videoId: 'earlyTlangVid',
+        langCode: 'en',
+        trackUrl:
+          'https://www.youtube.com/api/timedtext?v=earlyTlangVid&lang=en&fmt=json3',
+        events: [
+          { tStartMs: 0, dDurationMs: 3000, segs: [{ utf8: 'First source cue' }] },
+          { tStartMs: 3000, dDurationMs: 3000, segs: [{ utf8: 'Second source cue' }] },
+        ],
+      } satisfies YoutubeMainBridgeMessage,
+      '*',
+    );
+    window.postMessage(
+      {
+        source: BRAND.ytBridgeSourceMain,
+        type: 'playhead-tick',
+        videoId: 'earlyTlangVid',
+        currentTimeMs: 500,
+        paused: false,
+      } satisfies YoutubeMainBridgeMessage,
+      '*',
+    );
+
+    await vi.waitFor(() => {
+      expect(isolatedCtrl.getCues()).toEqual([
+        expect.objectContaining({
+          text: 'First source cue',
+          trans: '原生抢跑首句译文',
+        }),
+        expect.objectContaining({
+          text: 'Second source cue',
+          trans: '原生抢跑次句译文',
+        }),
+      ]);
+    });
+
+    // Zero paid LLM calls were fired because all cues were fulfilled by the stashed YouTube `tlang` payload!
+    expect(translateSpy).toHaveBeenCalledTimes(0);
+    expect(isolatedCtrl.getActiveCue()).toMatchObject({
+      original: 'First source cue',
+      translated: '原生抢跑首句译文',
+    });
+
+    isolatedCtrl.destroy();
+  });
 });

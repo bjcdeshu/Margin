@@ -8,6 +8,7 @@ import {
   expandAssistantPrompts,
   jsonBatchCodec,
   singleTextMtCodec,
+  splitDelimiterSegments,
   yamlPromptCodec,
 } from '../../src/core/prompts';
 import {
@@ -342,6 +343,229 @@ describe('DelimiterPromptCodec ("通用翻译" %% streaming & mismatch recovery)
       { id: 10, trans: '第一段' },
       { id: 30, trans: '第三段' },
     ]);
+  });
+
+  it('handles mixed inline/newline %%, unclosed chunk-end \\n%%, and literal %% preservation without premature stream locking (1a)', () => {
+    const items = [
+      { id: 1, text: 'Para 1' },
+      { id: 2, text: 'Para 2' },
+      { id: 3, text: 'Para 3' },
+    ];
+
+    // Batch decode: mixed inline + newline delimiters in both orders
+    expect(delimiterPromptCodec.decode('译文1 %% 译文2\n%%\n译文3', items)).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+      { id: 3, trans: '译文3' },
+    ]);
+    expect(delimiterPromptCodec.decode('译文1\n%%\n译文2 %% 译文3', items)).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+      { id: 3, trans: '译文3' },
+    ]);
+
+    // Streaming push: must NOT lock `"译文1"` on chunk 1 via inline fallback or shift slots when `\n%%\n` arrives in chunk 2
+    const mixedStream = delimiterPromptCodec.createStreamParser(items);
+    const chunk1Out = mixedStream.push('译文1 %% 译文2');
+    expect(chunk1Out.every((it) => it.partial === true)).toBe(true);
+    expect(chunk1Out).toEqual([{ id: 1, trans: '译文1', partial: true }]);
+
+    const chunk2Out = mixedStream.push('\n%%\n译文3');
+    expect(chunk2Out).toEqual([]);
+
+    const mixedDone = mixedStream.finish();
+    expect(mixedDone.allItems).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+      { id: 3, trans: '译文3' },
+    ]);
+    expect(mixedDone.newlyReady).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+      { id: 3, trans: '译文3' },
+    ]);
+
+    // Unclosed `\n%%` at end of chunk must NOT prematurely commit slot 0 via `$` if the line continues as `\n%%% 补充`
+    const unclosedStream = delimiterPromptCodec.createStreamParser([
+      { id: 11, text: 'First' },
+      { id: 22, text: 'Second' },
+    ]);
+    expect(unclosedStream.push('段落一\n%%')).toEqual([
+      { id: 11, trans: '段落一', partial: true },
+    ]);
+    expect(unclosedStream.push('% 补充\n%%\n段落二')).toEqual([
+      { id: 11, trans: '段落一\n%%% 补充' },
+      { id: 22, trans: '段落二', partial: true },
+    ]);
+    expect(unclosedStream.finish().allItems).toEqual([
+      { id: 11, trans: '段落一\n%%% 补充' },
+      { id: 22, trans: '段落二' },
+    ]);
+
+    // Literal `%%` preserved when `expectedCount` is already satisfied (both full line-split and after on-demand inline split)
+    expect(
+      splitDelimiterSegments('增长 50%% 以上\n%%\n第二段\n%%\n第三段', 3),
+    ).toEqual(['增长 50%% 以上', '第二段', '第三段']);
+    expect(
+      splitDelimiterSegments('译文1 %% 译文2\n%%\n折扣 50%% Off', 3),
+    ).toEqual(['译文1', '译文2', '折扣 50%% Off']);
+    // Same-segment inline split stops after filling missing slots and skips attached `50%%`
+    expect(
+      splitDelimiterSegments(
+        'First translation %% Discount 50%% off\n%%\nThird translation',
+        3,
+      ),
+    ).toEqual(['First translation', 'Discount 50%% off', 'Third translation']);
+    expect(
+      splitDelimiterSegments(
+        'Discount 50%% off %% Second translation\n%%\nThird translation',
+        3,
+      ),
+    ).toEqual(['Discount 50%% off', 'Second translation', 'Third translation']);
+    // Trailing empty slot preserved even when an earlier slot contains literal `50%%`, and trailing attached `Save 50%%` kept intact
+    expect(
+      splitDelimiterSegments(
+        'Discount 50%% off\n%%\nSecond translation\n%%',
+        3,
+      ),
+    ).toEqual(['Discount 50%% off', 'Second translation', '']);
+    expect(
+      splitDelimiterSegments(
+        'Discount 50%% off\n%%\nSecond translation %% Third translation',
+        3,
+      ),
+    ).toEqual(['Discount 50%% off', 'Second translation', 'Third translation']);
+    expect(
+      splitDelimiterSegments('First translation\n%%\nSave 50%%', 2),
+    ).toEqual(['First translation', 'Save 50%%']);
+  });
+
+  it('preserves empty first segments after stripThinkingBlocks trim and aligns consecutive empty segments \\n%%\\n%%\\n via lookahead (1b)', () => {
+    // Empty first source item (`"\n%%\n译文2"` and `"<think>...</think>\n%%\n译文2\n%%\n译文3"` trimmed to `"%%\n..."`)
+    const withEmptyFirst = [
+      { id: 1, text: '   ' },
+      { id: 2, text: 'Second' },
+      { id: 3, text: 'Third' },
+    ];
+    expect(
+      delimiterPromptCodec.decode(
+        '<think>plan</think>\n%%\n译文2\n%%\n译文3',
+        withEmptyFirst,
+      ),
+    ).toEqual([
+      { id: 1, trans: '' },
+      { id: 2, trans: '译文2' },
+      { id: 3, trans: '译文3' },
+    ]);
+    expect(
+      delimiterPromptCodec.decode('\n%%\n译文2', withEmptyFirst.slice(0, 2)),
+    ).toEqual([
+      { id: 1, trans: '' },
+      { id: 2, trans: '译文2' },
+    ]);
+
+    // Consecutive empty middle segments (`"译文1\n%%\n%%\n译文3"` & `"译文1\n%%\n%%\n%%\n译文4"`)
+    const threeItems = [
+      { id: 101, text: 'One' },
+      { id: 102, text: 'Two' },
+      { id: 103, text: 'Three' },
+    ];
+    expect(
+      delimiterPromptCodec.decode('译文1\n%%\n%%\n译文3', threeItems),
+    ).toEqual([
+      { id: 101, trans: '译文1' },
+      { id: 103, trans: '译文3' },
+    ]);
+    expect(splitDelimiterSegments('译文1\n%%\n%%\n%%\n译文4', 4)).toEqual([
+      '译文1',
+      '',
+      '',
+      '译文4',
+    ]);
+
+    // Streaming consecutive single-newline empty segments (`"译文1\n%%\n%%\n译文3"`)
+    const consecParser = delimiterPromptCodec.createStreamParser(threeItems);
+    expect(consecParser.push('译文1\n%%\n%%\n译文3')).toEqual([
+      { id: 101, trans: '译文1' },
+      { id: 103, trans: '译文3', partial: true },
+    ]);
+    expect(consecParser.finish()).toEqual({
+      newlyReady: [{ id: 103, trans: '译文3' }],
+      allItems: [
+        { id: 101, trans: '译文1' },
+        { id: 103, trans: '译文3' },
+      ],
+    });
+  });
+
+  it('cleans leading and trailing inline %% artifacts on outer segments in multi-item batches (1c)', () => {
+    const twoItems = [
+      { id: 1, text: 'First' },
+      { id: 2, text: 'Second' },
+    ];
+    expect(delimiterPromptCodec.decode('%% 译文1\n%%\n译文2', twoItems)).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+    ]);
+    expect(
+      delimiterPromptCodec.decode('%% 译文1\n%%\n译文2 %%', twoItems),
+    ).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2' },
+    ]);
+
+    const outerStream = delimiterPromptCodec.createStreamParser(twoItems);
+    expect(outerStream.push('%% 译文1\n%%\n译文2 %%')).toEqual([
+      { id: 1, trans: '译文1' },
+      { id: 2, trans: '译文2', partial: true },
+    ]);
+    expect(outerStream.finish()).toEqual({
+      newlyReady: [{ id: 2, trans: '译文2' }],
+      allItems: [
+        { id: 1, trans: '译文1' },
+        { id: 2, trans: '译文2' },
+      ],
+    });
+
+    // Streaming leading empty slot on non-empty items (`%%\nSecond\n%%\nThird`) aligns with batch decode without assigning Second -> id: 1
+    const threeNonEmpty = [
+      { id: 1, text: 'First' },
+      { id: 2, text: 'Second' },
+      { id: 3, text: 'Third' },
+    ];
+    const leadEmptyStream =
+      delimiterPromptCodec.createStreamParser(threeNonEmpty);
+    expect(
+      leadEmptyStream.push('%%\nSecond translation\n%%\nThird translation')
+        .filter((it) => !it.partial),
+    ).toEqual([]);
+    expect(leadEmptyStream.finish().allItems).toEqual([
+      { id: 2, trans: 'Second translation' },
+      { id: 3, trans: 'Third translation' },
+    ]);
+
+    // Streaming `\n%%\nFirst\n%%\n` followed by `%%\nThird` aligns with batch decode (`id: 1 -> First`, `id: 3 -> Third`)
+    const splitDecorationStream =
+      delimiterPromptCodec.createStreamParser(threeNonEmpty);
+    expect(
+      splitDecorationStream.push('\n%%\nFirst translation\n%%\n').filter((it) => !it.partial),
+    ).toEqual([]);
+    expect(splitDecorationStream.push('%%\nThird translation')).toEqual([
+      { id: 1, trans: 'First translation' },
+      { id: 3, trans: 'Third translation', partial: true },
+    ]);
+    expect(splitDecorationStream.finish().allItems).toEqual([
+      { id: 1, trans: 'First translation' },
+      { id: 3, trans: 'Third translation' },
+    ]);
+
+    // O(N) linear scan guard: 24 consecutive leading `\n\n%%\n\n` empty slots + text completes in < 25ms (zero backtracking stall)
+    const manyLeading = `${Array.from({ length: 24 }, () => '%%').join('\n\n')}\n\n末段译文`;
+    const t0 = performance.now();
+    const fastSegments = splitDelimiterSegments(manyLeading, 25);
+    expect(performance.now() - t0).toBeLessThan(25);
+    expect(fastSegments).toHaveLength(25);
+    expect(fastSegments[24]).toBe('末段译文');
   });
 });
 

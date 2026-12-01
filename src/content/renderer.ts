@@ -1005,6 +1005,41 @@ function hashAssistantFingerprint(
   return (h >>> 0).toString(36);
 }
 
+function hashStringFingerprint(input: string): string {
+  if (!input) return '0';
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function hashProviderGenerationFingerprint(
+  provider: MarginConfig['providers'][string] | undefined,
+): string {
+  if (!provider) return '0';
+  const payload = JSON.stringify([
+    provider.protocol ?? '',
+    provider.baseUrl ?? '',
+    provider.endpoints ?? [],
+    provider.enableContext ?? true,
+    provider.temperaturePolicy ?? null,
+    provider.thinkingPolicy ?? null,
+  ]);
+  return hashStringFingerprint(payload);
+}
+
+const ALL_TRANSLATION_SCENES: readonly TranslationScene[] = [
+  'webpage',
+  'input',
+  'subtitle',
+  'hover',
+  'selection',
+  'pdf',
+  'image',
+];
+
 let requestSeq = 0;
 function nextRequestId(scene: string): string {
   requestSeq += 1;
@@ -1358,6 +1393,74 @@ export class WebpageRenderer {
     return 'block';
   }
 
+  private resolveConfiguredStyleGuide(
+    scene: TranslationScene,
+    cfg: MarginConfig = this.config,
+  ): string | undefined {
+    const webpageCustom = cfg.webpage?.styleGuide?.trim();
+    if (webpageCustom) {
+      return webpageCustom;
+    }
+    const topLevelCustom = (
+      cfg as MarginConfig & { styleGuide?: string }
+    ).styleGuide?.trim();
+    if (topLevelCustom) {
+      return topLevelCustom;
+    }
+    const providerId = resolveProviderIdForScene(
+      scene,
+      cfg.routing,
+      cfg.providers,
+    );
+    const provider = cfg.providers[providerId] as
+      | (MarginConfig['providers'][string] & { styleGuide?: string })
+      | undefined;
+    const providerCustom = provider?.styleGuide?.trim();
+    if (providerCustom) {
+      return providerCustom;
+    }
+    const assistant = provider?.assistantId
+      ? (cfg.assistants[provider.assistantId] as
+          | (MarginConfig['assistants'][string] & { styleGuide?: string })
+          | undefined)
+      : undefined;
+    const assistantCustom =
+      assistant?.styleGuide?.trim() ||
+      assistant?.env?.styleGuide?.trim() ||
+      assistant?.env?.style_guide?.trim() ||
+      assistant?.env?.imt_style_guide?.trim();
+    if (assistantCustom) {
+      return assistantCustom;
+    }
+    return undefined;
+  }
+
+  private resolveEffectiveStyleGuide(
+    scene: TranslationScene,
+    cfg: MarginConfig = this.config,
+  ): string {
+    const configured = this.resolveConfiguredStyleGuide(scene, cfg);
+    if (configured) {
+      return configured;
+    }
+    const currentUrl = this.getUrl();
+    if (
+      cfg === this.config &&
+      this.pageContextCache &&
+      this.pageContextCache.url === currentUrl &&
+      this.pageContextCache.payload.styleGuide !== undefined
+    ) {
+      return this.pageContextCache.payload.styleGuide.trim();
+    }
+    let domain = '';
+    try {
+      domain = currentUrl ? new URL(currentUrl).hostname : '';
+    } catch {
+      domain = '';
+    }
+    return (inferDomainStyleGuide(domain, currentUrl) ?? '').trim();
+  }
+
   private makeCacheKey(
     scene: TranslationScene,
     tokenizedText: string,
@@ -1370,14 +1473,18 @@ export class WebpageRenderer {
     );
     const provider = this.config.providers[providerId];
     const model = provider?.model ?? '';
+    const providerGenFp = hashProviderGenerationFingerprint(provider);
     const assistantId = provider?.assistantId ?? '';
     const assistant = assistantId
       ? this.config.assistants[assistantId]
       : undefined;
     const assistantFp = hashAssistantFingerprint(assistant);
+    const styleGuideFp = hashStringFingerprint(
+      this.resolveEffectiveStyleGuide(scene, this.config),
+    );
     const glossaryFp = hashGlossaryFingerprint(this.config.glossary);
     const packsFp = (this.config.enabledGlossaryPacks ?? []).join(',');
-    return `${providerId}:${model}:${assistantId}:${assistantFp}:${this.config.sourceLang}->${this.config.targetLang}:${enableRichHtml ? '1' : '0'}:${glossaryFp}:${packsFp}:${tokenizedText}`;
+    return `${scene}:${providerId}:${model}:${providerGenFp}:${assistantId}:${assistantFp}:${this.config.sourceLang}->${this.config.targetLang}:${enableRichHtml ? '1' : '0'}:${styleGuideFp}:${glossaryFp}:${packsFp}:${tokenizedText}`;
   }
 
   private getPageContext(
@@ -1392,6 +1499,10 @@ export class WebpageRenderer {
       domain = '';
     }
 
+    const configuredStyleGuide = this.resolveConfiguredStyleGuide(
+      scene,
+      this.config,
+    );
     const providerId = resolveProviderIdForScene(
       scene,
       this.config.routing,
@@ -1399,8 +1510,11 @@ export class WebpageRenderer {
     );
     const provider = this.config.providers[providerId];
     if (provider && !provider.enableContext) {
-      if (!currentUrl && !domain && !prevContext) return undefined;
-      const styleGuide = inferDomainStyleGuide(domain, currentUrl);
+      const styleGuide =
+        configuredStyleGuide ?? inferDomainStyleGuide(domain, currentUrl);
+      if (!currentUrl && !domain && !prevContext && !styleGuide) {
+        return undefined;
+      }
       const threadContext = extractFocalThreadContext(this.doc, currentUrl);
       return {
         url: currentUrl,
@@ -1425,19 +1539,24 @@ export class WebpageRenderer {
       const extracted = extractPageContext(this.doc, currentUrl);
       const resolvedUrl = currentUrl || extracted.url;
       const resolvedDomain = domain || extracted.domain;
-      const styleGuide =
+      const defaultStyleGuide =
         extracted.styleGuide ??
         inferDomainStyleGuide(resolvedDomain, resolvedUrl);
       basePayload = {
         ...extracted,
         url: resolvedUrl,
         domain: resolvedDomain,
-        ...(styleGuide ? { styleGuide } : {}),
+        ...(defaultStyleGuide ? { styleGuide: defaultStyleGuide } : {}),
       };
       this.pageContextCache = { url: currentUrl, payload: basePayload };
     }
 
-    return prevContext ? { ...basePayload, prevContext } : basePayload;
+    const effectivePayload = configuredStyleGuide
+      ? { ...basePayload, styleGuide: configuredStyleGuide }
+      : basePayload;
+    return prevContext
+      ? { ...effectivePayload, prevContext }
+      : effectivePayload;
   }
 
   private resolveBatchLimits(scene: TranslationScene): {
@@ -5971,9 +6090,12 @@ export class WebpageRenderer {
     return this.maskRevealedGlobally;
   }
 
-  private computeTranslationConfigSignature(cfg: MarginConfig): string {
+  private computeSceneConfigSignature(
+    cfg: MarginConfig,
+    scene: TranslationScene,
+  ): string {
     const providerId = resolveProviderIdForScene(
-      'webpage',
+      scene,
       cfg.routing,
       cfg.providers,
     );
@@ -5982,11 +6104,14 @@ export class WebpageRenderer {
       ? cfg.assistants[provider.assistantId]
       : undefined;
     return JSON.stringify([
+      scene,
       cfg.sourceLang,
       cfg.targetLang,
       cfg.webpage.enableRichHtml,
+      this.resolveEffectiveStyleGuide(scene, cfg),
       providerId,
       provider?.model ?? '',
+      hashProviderGenerationFingerprint(provider),
       provider?.assistantId ?? '',
       hashAssistantFingerprint(assistant),
       hashGlossaryFingerprint(cfg.glossary),
@@ -5994,21 +6119,39 @@ export class WebpageRenderer {
     ]);
   }
 
+  private computeTranslationConfigSignature(cfg: MarginConfig): string {
+    return this.computeSceneConfigSignature(cfg, 'webpage');
+  }
+
+  private computeAllScenesCacheSignature(cfg: MarginConfig): string {
+    return ALL_TRANSLATION_SCENES.map((sc) =>
+      this.computeSceneConfigSignature(cfg, sc),
+    ).join('|');
+  }
+
   /**
    * Applies live configuration changes:
-   * - If `targetLang`, `sourceLang`, active provider/model/assistant, or glossary changed while
-   *   page translation is active, cleanly restores and re-runs `enablePageTranslation()`.
+   * - If `targetLang`, `sourceLang`, scene routing, active provider/model/thinkingPolicy/temperaturePolicy/assistant,
+   *   `styleGuide`, or glossary changed, clears in-memory `this.cache` & page context cache; if webpage translation
+   *   signature changed while active, cleanly restores and re-runs `enablePageTranslation()`.
    * - Otherwise updates `theme`, `displayMode`, and `uiColorMode` in place with zero API calls.
    */
   updateConfig(nextConfig: MarginConfig): void {
     const prevSig = this.computeTranslationConfigSignature(this.config);
     const nextSig = this.computeTranslationConfigSignature(nextConfig);
+    const prevAllScenesSig = this.computeAllScenesCacheSignature(this.config);
+    const nextAllScenesSig = this.computeAllScenesCacheSignature(nextConfig);
     const prevDisplayMode = this.config.webpage.displayMode;
     const prevTargetLang = this.config.targetLang;
     this.config = nextConfig;
 
     if (this.statusHost) {
       this.statusHost.setAttribute('data-display-mode', nextConfig.uiColorMode);
+    }
+
+    if (prevAllScenesSig !== nextAllScenesSig) {
+      this.cache.clear();
+      this.invalidatePageContextCache();
     }
 
     if (prevSig !== nextSig) {

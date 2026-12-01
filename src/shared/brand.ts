@@ -1,7 +1,7 @@
 export const BRAND = {
   name: 'Margin',
   slug: 'margin',
-  version: '2.3.7',
+  version: '2.3.8',
   tagline: 'Quiet editorial translation for web, input, video, PDF & images',
   pinnedExtensionId: 'gdkbmfndollgfmblnielgfdpeoabekbf',
   storageKeyConfig: 'margin:config:v2',

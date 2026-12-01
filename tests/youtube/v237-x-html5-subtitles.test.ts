@@ -1360,4 +1360,183 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     treeWalkerSpy.mockRestore();
     controller.destroy();
   });
+
+  it('rebases SMPTE 01:00:00 on native <track> hydration and preserves in-flight/cached .vtt translations without key-switch resets', async () => {
+    setTestUrl('https://x.com/DariaIv27369195/status/19920099');
+
+    // Case 1: Initial `cues = []` fetches `.vtt` (SMPTE 01:00:01 -> rebased to 1000ms), then native `<track>` hydrates SMPTE cues while batch is in-flight!
+    const smpteVtt = [
+      'WEBVTT',
+      '',
+      '01:00:01.000 --> 01:00:04.000',
+      'SMPTE first cue',
+      '',
+      '01:00:04.500 --> 01:00:08.000',
+      'SMPTE second cue',
+    ].join('\n');
+
+    const origFetch = window.fetch;
+    window.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('smpte-broadcast.vtt')) {
+        return new Response(smpteVtt, { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const trackCtrl = createSpiedTextTrack({
+      id: 'smpte-track-1',
+      kind: 'subtitles',
+      language: 'en',
+      label: 'English',
+      initialMode: 'showing',
+      cues: [],
+      activeCues: [],
+    });
+    const trackListCtrl = createFakeTrackList([trackCtrl.track]);
+    const video = createXVideoElement({
+      muted: false,
+      paused: false,
+      currentTime: 1.5,
+      duration: 120, // 2-minute video (< 3,600s SMPTE offset)
+      currentSrc: 'https://video.example/smpte.mp4',
+      rect: { top: 143, left: 238, width: 502, height: 283 },
+      textTracks: trackListCtrl.list,
+    });
+    const trackEl = document.createElement('track');
+    trackEl.kind = 'subtitles';
+    trackEl.srclang = 'en';
+    trackEl.label = 'English';
+    trackEl.default = true;
+    trackEl.src = 'https://x.com/captions/smpte-broadcast.vtt';
+    video.appendChild(trackEl);
+
+    const wrap = document.createElement('div');
+    mockElementRect(wrap, { top: 143, left: 238, width: 502, height: 283 });
+    wrap.appendChild(video);
+    document.body.appendChild(wrap);
+
+    let resolveInflightBatch!: () => void;
+    const signals: AbortSignal[] = [];
+    const translateSpy = vi.fn(
+      (req: TranslateBatchRequest, signal: AbortSignal) => {
+        signals.push(signal);
+        return new Promise<TranslateBatchResponse>((resolve) => {
+          resolveInflightBatch = () => {
+            resolve({
+              ok: true,
+              requestId: req.requestId,
+              providerId: 'mock',
+              model: 'mock',
+              items: req.items.map((it) => ({
+                id: it.id,
+                trans: `校准译:${it.text}`,
+              })),
+              diagnostic: {} as never,
+            });
+          };
+        });
+      },
+    );
+
+    const controller = createSubtitleIsolatedController({
+      loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {},
+      translateBatch: translateSpy,
+    });
+    await controller.start();
+    await vi.advanceTimersByTimeAsync(50);
+
+    // `.vtt` fallback loaded & rebased SMPTE cues and kicked off 1 in-flight batch
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+    expect(signals[0]?.aborted).toBe(false);
+    expect(controller.getCues()[0]?.tStartMs).toBe(1000);
+
+    // Browser now hydrates native `<track>` with raw SMPTE 01:00:01..01:00:08 timestamps while batch #1 is STILL in-flight!
+    trackCtrl.cues.push(
+      { startTime: 3601, endTime: 3604, text: 'SMPTE first cue' },
+      { startTime: 3604.5, endTime: 3608, text: 'SMPTE second cue' },
+    );
+    trackCtrl.activeCues.push({
+      startTime: 3601,
+      endTime: 3604,
+      text: 'SMPTE first cue',
+    });
+    trackCtrl.fireCueChange();
+    await vi.advanceTimersByTimeAsync(600);
+
+    // In-flight `.vtt` request MUST NOT be aborted, NO second request fired, and cues stay rebased at 1000ms (no 1-hour drift)!
+    expect(signals[0]?.aborted).toBe(false);
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+    expect(controller.getCues()[0]?.tStartMs).toBe(1000);
+    expect(controller.getCues()[1]?.tStartMs).toBe(4500);
+
+    // Resolve the single in-flight batch -> translations land & render at currentTime = 1.5s
+    resolveInflightBatch();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(controller.getCues()[0]).toMatchObject({
+      tStartMs: 1000,
+      text: 'SMPTE first cue',
+      trans: '校准译:SMPTE first cue',
+    });
+    expect(controller.getActiveCue()).toMatchObject({
+      original: 'SMPTE first cue',
+      translated: '校准译:SMPTE first cue',
+    });
+
+    // Subsequent 500ms polls after completion keep cached translations with 0 extra translateBatch calls
+    await vi.advanceTimersByTimeAsync(1_200);
+    expect(translateSpy).toHaveBeenCalledTimes(1);
+    controller.destroy();
+    wrap.remove();
+
+    // Case 2: Direct native `<track>` hydration (`cues.length > 0` from frame 0 without `.vtt` fetch) also rebases SMPTE 01:00:00!
+    const directTrackCtrl = createSpiedTextTrack({
+      id: 'smpte-direct',
+      kind: 'subtitles',
+      language: 'en',
+      initialMode: 'showing',
+      cues: [{ startTime: 3602, endTime: 3606, text: 'Direct hydrated SMPTE' }],
+    });
+    const directVideo = createXVideoElement({
+      muted: false,
+      paused: false,
+      currentTime: 2.5,
+      duration: 90,
+      currentSrc: 'https://video.example/direct-smpte.mp4',
+      rect: { top: 143, left: 238, width: 502, height: 283 },
+      textTracks: createFakeTrackList([directTrackCtrl.track]).list,
+    });
+    const directWrap = document.createElement('div');
+    mockElementRect(directWrap, { top: 143, left: 238, width: 502, height: 283 });
+    directWrap.appendChild(directVideo);
+    document.body.appendChild(directWrap);
+
+    const directCtrl = createSubtitleIsolatedController({
+      loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {},
+      translateBatch: async (req) => ({
+        ok: true,
+        requestId: req.requestId,
+        providerId: 'mock',
+        model: 'mock',
+        items: req.items.map((it) => ({ id: it.id, trans: `直水合:${it.text}` })),
+        diagnostic: {} as never,
+      }),
+    });
+    await directCtrl.start();
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(directCtrl.getCues()[0]).toMatchObject({
+      tStartMs: 2000,
+      text: 'Direct hydrated SMPTE',
+      trans: '直水合:Direct hydrated SMPTE',
+    });
+    expect(directCtrl.getActiveCue()).toMatchObject({
+      original: 'Direct hydrated SMPTE',
+      translated: '直水合:Direct hydrated SMPTE',
+    });
+
+    directCtrl.destroy();
+    window.fetch = origFetch;
+  });
 });

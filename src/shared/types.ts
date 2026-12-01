@@ -153,6 +153,7 @@ export interface WebpageSettings {
   autoTranslateMatches: boolean;
   autoTranslateMode: AutoTranslateMode;
   autoTranslateLanguages?: string[];
+  styleGuide?: string;
 }
 
 export interface InputTranslateSettings {

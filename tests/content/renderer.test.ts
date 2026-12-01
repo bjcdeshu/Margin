@@ -4599,4 +4599,174 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     );
     idRenderer.destroy();
   });
+
+  it('invalidates WebpageRenderer memory cache and signature across scene, thinkingPolicy, and styleGuide changes while keeping theme/displayMode zero-network', async () => {
+    document.body.innerHTML =
+      '<article><p id="cfg-p"> Speculative decoding accelerates autoregressive inference without altering output distributions. </p></article>';
+    const p = document.getElementById('cfg-p')!;
+
+    const cfg = createDefaultMarginConfig();
+    cfg.providers['oapi-main'] = {
+      ...cfg.providers['google-free'],
+      id: 'oapi-main',
+      name: 'OpenAI Main',
+      preset: 'openai',
+      protocol: 'openai-chat',
+      enabled: true,
+      baseUrl: 'https://api.openai.com/v1/chat/completions',
+      apiKeys: ['sk-FAKE'],
+      model: 'gpt-6-luna',
+      models: ['gpt-6-luna'],
+      assistantId: 'builtin-yaml',
+      enableContext: true,
+      enableRichHtml: true,
+      stream: 'off',
+      thinkingPolicy: { mode: 'provider-default' },
+      temperaturePolicy: { mode: 'omit' },
+    };
+    cfg.providers['oapi-hover'] = {
+      ...cfg.providers['oapi-main'],
+      id: 'oapi-hover',
+      name: 'OpenAI Hover',
+      model: 'gpt-6-hover',
+    };
+    cfg.routing.webpage = 'oapi-main';
+    cfg.routing.hover = 'inherit';
+
+    const seenRequests: TranslateBatchRequest[] = [];
+    let callSeq = 0;
+    const renderer = new WebpageRenderer({
+      config: structuredClone(cfg),
+      doc: document,
+      getUrl: () => 'https://arxiv.org/abs/2611.00001',
+      transport: async (req) => {
+        callSeq += 1;
+        seenRequests.push(structuredClone(req));
+        return {
+          ok: true,
+          requestId: req.requestId,
+          providerId: 'oapi-main',
+          model: 'gpt-6-luna',
+          items: req.items.map((it) => ({
+            id: it.id,
+            trans: `[#${callSeq}:${req.scene}:${req.context?.styleGuide?.slice(0, 12) ?? 'none'}]`,
+          })),
+          diagnostic: makeMockDiagnostic(),
+        };
+      },
+    });
+
+    // 1. Enable webpage translation -> populates L1 cache (#1)
+    renderer.enablePageTranslation();
+    await vi.waitFor(() => {
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#1:webpage:Academic & r]',
+      );
+    });
+    expect(callSeq).toBe(1);
+    expect(renderer.cache.size).toBe(1);
+
+    // 2. Pure UI `theme` / `displayMode` update -> does NOT clear `renderer.cache` and makes 0 network calls
+    const themeOnlyCfg = structuredClone(cfg);
+    themeOnlyCfg.webpage.theme = 'opacity';
+    renderer.updateConfig(themeOnlyCfg);
+    expect(callSeq).toBe(1);
+    expect(renderer.cache.size).toBe(1);
+
+    // 3. `scene` differentiation in `makeCacheKey`: translating the same paragraph under `'hover'`
+    //    (even with `routing.hover = 'inherit'`) must NOT collide with `'webpage'` cache entry!
+    renderer.restorePage();
+    await renderer.toggleSingleBlock(p, 'hover');
+    expect(callSeq).toBe(2);
+    expect(seenRequests[1]?.scene).toBe('hover');
+    expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+      '[#2:hover:Academic & r]',
+    );
+    expect(renderer.cache.size).toBe(2);
+    renderer.restorePage();
+
+    // 4. `thinkingPolicy` change (`provider-default` -> `enabled` 2048 -> `enabled` 4096) clears `renderer.cache` & re-translates active page!
+    renderer.enablePageTranslation();
+    await vi.waitFor(() => {
+      // Hits existing `'webpage'` cache entry (#1) before `thinkingPolicy` changes
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#1:webpage:Academic & r]',
+      );
+    });
+    expect(callSeq).toBe(2);
+
+    const thinkingCfg = structuredClone(themeOnlyCfg);
+    thinkingCfg.providers['oapi-main'].thinkingPolicy = {
+      mode: 'enabled',
+      budgetTokens: 2048,
+    };
+    renderer.updateConfig(thinkingCfg);
+    await vi.waitFor(() => {
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#3:webpage:Academic & r]',
+      );
+    });
+    expect(callSeq).toBe(3);
+
+    const budgetChangedCfg = structuredClone(thinkingCfg);
+    budgetChangedCfg.providers['oapi-main'].thinkingPolicy = {
+      mode: 'enabled',
+      budgetTokens: 4096,
+    };
+    renderer.updateConfig(budgetChangedCfg);
+    await vi.waitFor(() => {
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#4:webpage:Academic & r]',
+      );
+    });
+    expect(callSeq).toBe(4);
+
+    // 5. Custom `styleGuide` change (`webpage.styleGuide`) clears `renderer.cache` & `pageContextCache`, forwarding new `context.styleGuide`!
+    const customStyleCfg = structuredClone(budgetChangedCfg);
+    customStyleCfg.webpage.styleGuide = ' Tersely Formal Patent Claims ';
+    renderer.updateConfig(customStyleCfg);
+    await vi.waitFor(() => {
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#5:webpage:Tersely Form]',
+      );
+    });
+    expect(callSeq).toBe(5);
+    expect(seenRequests[4]?.context?.styleGuide).toBe(
+      'Tersely Formal Patent Claims',
+    );
+
+    // 6. Scene routing change (`routing.hover` switched with its own custom `assistant.env.styleGuide` while `webpage` uses domain default)
+    //    clears stale `renderer.cache` and NEVER leaks hover's styleGuide into `pageContextCache` for subsequent webpage requests!
+    const hoverRouteCfg = structuredClone(budgetChangedCfg);
+    hoverRouteCfg.assistants['hover-ast'] = {
+      ...structuredClone(hoverRouteCfg.assistants['builtin-yaml']),
+      id: 'hover-ast',
+      env: {
+        ...hoverRouteCfg.assistants['builtin-yaml'].env,
+        styleGuide: 'Hover-Only Playful Slang',
+      },
+    };
+    hoverRouteCfg.providers['oapi-hover'].assistantId = 'hover-ast';
+    hoverRouteCfg.routing.hover = 'oapi-hover';
+    renderer.restorePage();
+    renderer.updateConfig(hoverRouteCfg);
+    expect(renderer.cache.size).toBe(0);
+
+    // Prime `pageContextCache` via `hover` first, then run `webpage` -> `webpage` must still receive domain `Academic & r`, NOT `Hover-Only P`!
+    await renderer.toggleSingleBlock(p, 'hover');
+    expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+      '[#6:hover:Hover-Only P]',
+    );
+    renderer.restorePage();
+
+    renderer.enablePageTranslation();
+    await vi.waitFor(() => {
+      expect(p.querySelector('.margin-trans-root')?.textContent).toBe(
+        '[#7:webpage:Academic & r]',
+      );
+    });
+    expect(callSeq).toBe(7);
+
+    renderer.destroy();
+  });
 });
