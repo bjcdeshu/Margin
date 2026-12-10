@@ -416,4 +416,33 @@ cue-2
       { tStartMs: 1000, dDurationMs: 2000, text: '漢字を学ぶ', wWinId: 1 },
     ]);
   });
+
+  it('bounds rolling aAppend=1 merges on the same wWinId so malformed long tracks never collapse into one 30s cue', () => {
+    const malformedLongTrack: YoutubeRawJson3Event[] = [
+      { tStartMs: 0, dDurationMs: 3000, wWinId: 1, segs: [{ utf8: 'Opening line' }] },
+      { tStartMs: 20_000, dDurationMs: 3000, wWinId: 1, aAppend: 1, segs: [{ utf8: 'Twenty seconds later' }] },
+      { tStartMs: 396_000, dDurationMs: 3000, wWinId: 1, aAppend: 1, segs: [{ utf8: 'At six thirty six' }] },
+    ];
+    const cues = normalizeYoutubeEvents(malformedLongTrack);
+    expect(cues).toHaveLength(3);
+    expect(cues[0]).toMatchObject({ tStartMs: 0, text: 'Opening line' });
+    expect(cues[1]).toMatchObject({ tStartMs: 20_000, text: 'Twenty seconds later' });
+    expect(cues[2]).toMatchObject({ tStartMs: 396_000, text: 'At six thirty six' });
+    expect(findActiveCueIndex(cues, 396_500)).toBe(2);
+  });
+
+  it('applies the append length cap to the resulting merged text so prefix-extension replacements are not double-counted', () => {
+    const base220 = 'A'.repeat(220);
+    const extended230 = `${base220}0123456789`;
+    const cues = normalizeYoutubeEvents([
+      { tStartMs: 1000, dDurationMs: 1000, wWinId: 1, segs: [{ utf8: base220 }] },
+      { tStartMs: 1500, dDurationMs: 1000, wWinId: 1, aAppend: 1, segs: [{ utf8: extended230 }] },
+    ]);
+    expect(cues).toHaveLength(1);
+    expect(cues[0]).toMatchObject({
+      tStartMs: 1000,
+      dDurationMs: 1500,
+      text: extended230,
+    });
+  });
 });

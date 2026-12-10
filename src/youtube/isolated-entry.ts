@@ -1025,8 +1025,16 @@ export function createSubtitleIsolatedController(
     }
 
     renderedCueState = cue;
+    const { originalLine, translatedLine } = resolveRenderedCueLines(cue);
     if (isYoutube) {
-      setNativeYoutubeCaptionSuppression(true);
+      // In `target-only` mode, only suppress native YouTube captions while a translated line is actually rendered
+      // (so untranslated cues or track-timing gaps never leave both caption layers hidden).
+      // In `bilingual`/`source-only`, keep suppression steady across brief cue gaps to prevent 1-frame flashes.
+      const shouldSuppressNative =
+        cue.mode === 'target-only'
+          ? Boolean(translatedLine)
+          : !(Boolean(cue.original) && !originalLine && !translatedLine);
+      setNativeYoutubeCaptionSuppression(shouldSuppressNative);
     } else {
       // P2-1: set only the `<video>` attribute here; TreeWalker runs strictly on ON_ACTIVE entry, cuechange & click recheck
       setHtml5VideoCueSuppressedOnly(boundHtml5Video);
@@ -1059,8 +1067,6 @@ export function createSubtitleIsolatedController(
         lastAppliedStyleSig = nextStyleSig;
       }
     }
-
-    const { originalLine, translatedLine } = resolveRenderedCueLines(cue);
 
     let origSeg = origEl.querySelector<HTMLElement>('.margin-sub-seg');
     if (!origSeg) {
@@ -1134,6 +1140,15 @@ export function createSubtitleIsolatedController(
     const hasContent = Boolean(lines.originalLine || lines.translatedLine);
 
     if (hasContent) {
+      cancelClearTimer();
+      applyOverlayDom(normalized);
+      return;
+    }
+
+    // Active cue exists (`normalized.original`) but Margin has no displayable line (e.g. `target-only`
+    // cue whose translation is pending/failed): cancel any stale clear timer and apply immediately so
+    // YouTube native captions are restored instead of leaving both layers hidden.
+    if (isYoutube && Boolean(normalized.original)) {
       cancelClearTimer();
       applyOverlayDom(normalized);
       return;

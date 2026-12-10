@@ -18,7 +18,7 @@ import {
   type YoutubeExtendedBridgeMessage,
   type YoutubeIsolatedToMainMessage,
 } from './shared';
-import { parseYoutubeTimedTextPayload } from './timeline';
+import { normalizeYoutubeEvents, parseYoutubeTimedTextPayload } from './timeline';
 
 export {
   extractYoutubeVideoId,
@@ -32,12 +32,115 @@ export {
 export const MAIN_CONTROLLER_KEY = '__marginYoutubeMainControllerV2__';
 const MAX_STASHED_VIDEOS = 6;
 const MAX_STASHED_TRACKS_PER_VIDEO = 8;
+const MANUAL_CAPTION_INTERACTION_WINDOW_MS = 4_000;
+const FALLBACK_RETRY_COOLDOWN_MS = 1_200;
 
 export interface CapturedTrackRecord {
   videoId: string;
   langCode: string;
   trackUrl: string;
   events: YoutubeRawJson3Event[];
+}
+
+export function normalizeYoutubeLangTag(raw?: string | null): string {
+  let value = String(raw ?? '').trim();
+  if (!value) return '';
+  // Strip YouTube vssId prefix (`a.ja`, `t.en`, `.en-US`) and numeric/track suffixes (`ja.4`, `en-US.10`, `.en.CC1`)
+  value = value.replace(/^(?:a\.|t\.|\.)/i, '').split('.')[0] ?? '';
+  value = value.replace(/_/g, '-').trim().toLowerCase();
+  if (!value || value === 'auto' || value === 'und') return '';
+  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(value)) return '';
+  return value;
+}
+
+export function extractPrimaryYoutubeLang(raw?: string | null): string {
+  const normalized = normalizeYoutubeLangTag(raw);
+  if (!normalized) return '';
+  return normalized.split('-')[0] ?? '';
+}
+
+const MAX_CANDIDATE_URLS_PER_TRACK = 4;
+
+const ALLOWED_YOUTUBE_TIMEDTEXT_HOSTS = new Set([
+  'youtube.com',
+  'www.youtube.com',
+  'm.youtube.com',
+  'music.youtube.com',
+  'youtube-nocookie.com',
+  'www.youtube-nocookie.com',
+]);
+
+export function isAllowedYoutubeTimedTextUrl(
+  rawUrl: string,
+  expectedVideoId?: string,
+  baseOrigin = 'https://www.youtube.com',
+): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl, baseOrigin);
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!ALLOWED_YOUTUBE_TIMEDTEXT_HOSTS.has(host)) {
+      return false;
+    }
+    if (parsed.pathname !== '/api/timedtext') return false;
+    if (expectedVideoId) {
+      const urlVid = extractYoutubeVideoId(parsed.href);
+      if (urlVid !== expectedVideoId) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function deriveBaseTimedTextUrlFromTlang(
+  tlangUrl: string,
+  baseOrigin = 'https://www.youtube.com',
+  expectedVideoId?: string,
+): string {
+  try {
+    const parsed = new URL(tlangUrl, baseOrigin);
+    if (!parsed.searchParams.get('tlang')) return '';
+    parsed.searchParams.delete('tlang');
+    if (!parsed.searchParams.get('fmt')) {
+      parsed.searchParams.set('fmt', 'json3');
+    }
+    const derived = parsed.toString();
+    if (!isAllowedYoutubeTimedTextUrl(derived, expectedVideoId, baseOrigin)) {
+      return '';
+    }
+    return derived;
+  } catch {
+    return '';
+  }
+}
+
+function parseUsableYoutubeTimedTextEvents(
+  rawBody: string,
+): YoutubeRawJson3Event[] {
+  if (!rawBody) return [];
+  const events = parseYoutubeTimedTextPayload(rawBody);
+  if (events.length === 0) return [];
+  if (normalizeYoutubeEvents(events).length === 0) return [];
+  return events;
+}
+
+interface YoutubePotParams {
+  pot: string;
+  potc?: string;
+}
+
+function extractPotParamsFromUrl(urlLike: string): YoutubePotParams | null {
+  try {
+    const parsed = new URL(urlLike, 'https://www.youtube.com');
+    const pot = (parsed.searchParams.get('pot') ?? '').trim();
+    if (!pot) return null;
+    const potc = (parsed.searchParams.get('potc') ?? '').trim() || undefined;
+    return { pot, ...(potc ? { potc } : {}) };
+  } catch {
+    return null;
+  }
 }
 
 function extractLangFromTimedTextUrl(trackUrl: string): string {
@@ -50,6 +153,15 @@ function extractLangFromTimedTextUrl(trackUrl: string): string {
     );
   } catch {
     return 'auto';
+  }
+}
+
+function extractBaseLangFromTimedTextUrl(trackUrl: string): string {
+  try {
+    const parsed = new URL(trackUrl, 'https://www.youtube.com');
+    return parsed.searchParams.get('lang') || '';
+  } catch {
+    return '';
   }
 }
 
@@ -67,12 +179,35 @@ export interface YoutubeMainControllerOptions {
   initialCapturedTracks?: readonly CapturedTrackRecord[];
 }
 
-interface YoutubeCaptionTrackMeta {
+export interface YoutubeCaptionTrackMeta {
   baseUrl?: string;
+  url?: string;
+  candidateUrls?: string[];
   languageCode?: string;
   vssId?: string;
   vss_id?: string;
   kind?: string;
+  name?: string;
+  isDefault?: boolean;
+  is_default?: boolean;
+}
+
+interface YoutubePlayerAudioTrackMeta {
+  audioTrackId?: string;
+  defaultCaptionTrackIndex?: number;
+  captionTrackIndices?: number[];
+  hasDefaultTrack?: boolean;
+}
+
+interface YoutubeStreamingAdaptiveFormatMeta {
+  mimeType?: string;
+  url?: string;
+  xtags?: string;
+  audioTrack?: {
+    id?: string;
+    displayName?: string;
+    audioIsDefault?: boolean;
+  };
 }
 
 interface YoutubeActiveCaptionOption {
@@ -81,6 +216,352 @@ interface YoutubeActiveCaptionOption {
   languageCode?: string;
   language_code?: string;
   kind?: string;
+}
+
+interface YoutubeOriginalAudioContext {
+  originalLang: string;
+  originalPrimaryLang: string;
+  defaultCaptionTrackIndex: number | null;
+  serverDefaultVssId: string;
+  serverDefaultLang: string;
+  signedTracks: YoutubeCaptionTrackMeta[];
+}
+
+type YtPlayerElement = HTMLElement & {
+  getOption?: (moduleName: string, optionName: string) => unknown;
+  getAudioTrack?: () => unknown;
+  getAvailableAudioTracks?: () => unknown;
+  getSubtitlesUserSettings?: () => unknown;
+  getVideoData?: () => { video_id?: string };
+  getPlayerResponse?: () => YoutubePlayerResponseShape;
+};
+
+interface YoutubePlayerResponseShape {
+  videoDetails?: { videoId?: string };
+  streamingData?: {
+    adaptiveFormats?: YoutubeStreamingAdaptiveFormatMeta[];
+  };
+  captions?: {
+    playerCaptionsTracklistRenderer?: {
+      defaultAudioTrackIndex?: number;
+      audioTracks?: YoutubePlayerAudioTrackMeta[];
+      captionTracks?: YoutubeCaptionTrackMeta[];
+    };
+  };
+}
+
+function extractAudioTrackDescriptor(
+  trackObj: unknown,
+  videoId: string,
+): {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  isAutoDubbed: boolean;
+  isOriginalHint: boolean;
+  captionTracks: YoutubeCaptionTrackMeta[];
+} | null {
+  if (!trackObj || typeof trackObj !== 'object') return null;
+  const rec = trackObj as Record<string, unknown>;
+  let id = '';
+  let name = '';
+  let isDefault = false;
+  let isAutoDubbed = false;
+  let isOriginalHint = false;
+
+  const candidates: Array<Record<string, unknown>> = [rec];
+  for (const val of Object.values(rec)) {
+    if (
+      val &&
+      typeof val === 'object' &&
+      !Array.isArray(val) &&
+      ('isAutoDubbed' in val ||
+        'isDefault' in val ||
+        ('name' in val && 'id' in val))
+    ) {
+      candidates.push(val as Record<string, unknown>);
+    }
+  }
+
+  for (const obj of candidates) {
+    if (typeof obj.isAutoDubbed === 'boolean') {
+      isAutoDubbed = obj.isAutoDubbed;
+    }
+    if (typeof obj.isDefault === 'boolean' && obj.isDefault) {
+      isDefault = true;
+    }
+    if (typeof obj.name === 'string' && obj.name.trim() && !name) {
+      name = obj.name.trim();
+    }
+    if (typeof obj.displayName === 'string' && obj.displayName.trim() && !name) {
+      name = obj.displayName.trim();
+    }
+    if (typeof obj.id === 'string' && obj.id.trim()) {
+      const rawId = obj.id.trim();
+      if (
+        !rawId.includes(';') &&
+        /^[a-z]{2,3}(?:[-_][a-z0-9]+)*(?:\.\d+)?$/i.test(rawId)
+      ) {
+        id = rawId;
+      }
+    }
+  }
+
+  if (typeof rec.id === 'string' && rec.id.includes(';')) {
+    const b64 = rec.id
+      .slice(rec.id.indexOf(';') + 1)
+      .replace(/-/g, '+')
+      .replace(/_/g, '/');
+    try {
+      const decoded = typeof atob === 'function' ? atob(b64) : '';
+      if (decoded.includes('dubbed-auto')) {
+        isAutoDubbed = true;
+      }
+      if (decoded.includes('original') && !decoded.includes('dubbed-auto')) {
+        isOriginalHint = true;
+      }
+      if (!id) {
+        const langMatch = /lang[^a-zA-Z]*([a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*)/.exec(
+          decoded,
+        );
+        if (langMatch?.[1]) {
+          id = langMatch[1];
+        }
+      }
+    } catch {
+      // Ignore malformed base64 in audioTrack id
+    }
+  }
+
+  if (!isAutoDubbed && /\boriginal\b|原声|原音|オリジナル|원본/i.test(name)) {
+    isOriginalHint = true;
+  }
+
+  const rawCaptionTracks = Array.isArray(rec.captionTracks)
+    ? rec.captionTracks
+    : [];
+  const captionTracks: YoutubeCaptionTrackMeta[] = [];
+  for (const ct of rawCaptionTracks) {
+    if (!ct || typeof ct !== 'object') continue;
+    const ctRec = ct as Record<string, unknown>;
+    const rawUrl =
+      (typeof ctRec.url === 'string' && ctRec.url) ||
+      (typeof ctRec.baseUrl === 'string' && ctRec.baseUrl) ||
+      '';
+    if (!rawUrl || !isAllowedYoutubeTimedTextUrl(rawUrl, videoId || undefined)) {
+      continue;
+    }
+    captionTracks.push({
+      baseUrl: rawUrl,
+      url: rawUrl,
+      candidateUrls: [rawUrl],
+      languageCode:
+        typeof ctRec.languageCode === 'string' ? ctRec.languageCode : undefined,
+      vssId:
+        (typeof ctRec.vssId === 'string' && ctRec.vssId) ||
+        (typeof ctRec.vss_id === 'string' && ctRec.vss_id) ||
+        undefined,
+      kind: typeof ctRec.kind === 'string' ? ctRec.kind : undefined,
+      name: typeof ctRec.name === 'string' ? ctRec.name : undefined,
+      isDefault:
+        typeof ctRec.isDefault === 'boolean' ? ctRec.isDefault : undefined,
+    });
+  }
+
+  return { id, name, isDefault, isAutoDubbed, isOriginalHint, captionTracks };
+}
+
+function getCaptionTrackIdentityKey(t: YoutubeCaptionTrackMeta): string {
+  const url = t.baseUrl ?? t.url ?? '';
+  let urlVss = '';
+  let urlLang = '';
+  let urlKind = '';
+  try {
+    const parsed = new URL(url, 'https://www.youtube.com');
+    urlVss =
+      parsed.searchParams.get('vss_id') ??
+      parsed.searchParams.get('vssId') ??
+      '';
+    urlLang = parsed.searchParams.get('lang') ?? '';
+    urlKind = parsed.searchParams.get('kind') ?? '';
+  } catch {
+    // Ignore URL parse errors
+  }
+  const vss = String(t.vssId ?? t.vss_id ?? urlVss).trim().toLowerCase();
+  if (vss) return `vss:${vss}`;
+  const lang = normalizeYoutubeLangTag(t.languageCode ?? urlLang);
+  const kind = String(t.kind ?? urlKind).trim().toLowerCase();
+  return `lk:${lang}|${kind}`;
+}
+
+function collectDistinctTrackUrls(
+  urls: readonly (string | undefined)[],
+): string[] {
+  const out: string[] = [];
+  for (const raw of urls) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    if (!trimmed || out.includes(trimmed)) continue;
+    out.push(trimmed);
+    if (out.length >= MAX_CANDIDATE_URLS_PER_TRACK) break;
+  }
+  return out;
+}
+
+function getCaptionTrackFallbackMatchKey(t: YoutubeCaptionTrackMeta): string {
+  const url = t.baseUrl ?? t.url ?? '';
+  let urlVss = '';
+  let urlLang = '';
+  let urlKind = '';
+  let urlName = '';
+  try {
+    const parsed = new URL(url, 'https://www.youtube.com');
+    urlVss =
+      parsed.searchParams.get('vss_id') ??
+      parsed.searchParams.get('vssId') ??
+      '';
+    urlLang = parsed.searchParams.get('lang') ?? '';
+    urlKind = parsed.searchParams.get('kind') ?? '';
+    urlName = parsed.searchParams.get('name') ?? '';
+  } catch {
+    // Ignore URL parse errors
+  }
+  const vss = String(t.vssId ?? t.vss_id ?? urlVss).trim().toLowerCase();
+  const lang = normalizeYoutubeLangTag(t.languageCode ?? urlLang ?? vss);
+  const rawKind = String(t.kind ?? urlKind).trim().toLowerCase();
+  const isAsr = rawKind === 'asr' || vss.startsWith('a.');
+  const name = String(t.name ?? urlName).trim();
+  if (!lang) return '';
+  return `${lang}|${isAsr ? 'asr' : 'manual'}|${name}`;
+}
+
+function mergePlayerCaptionTracks(
+  playerRespTracks: readonly YoutubeCaptionTrackMeta[],
+  signedTracks: readonly YoutubeCaptionTrackMeta[],
+): YoutubeCaptionTrackMeta[] {
+  const signedEntries: Array<{
+    track: YoutubeCaptionTrackMeta;
+    key: string;
+    fallbackKey: string;
+    hasVss: boolean;
+  }> = [];
+  const signedByKey = new Map<string, YoutubeCaptionTrackMeta>();
+  for (const st of signedTracks) {
+    const rawUrl = st.baseUrl ?? st.url ?? '';
+    if (!rawUrl) continue;
+    const key = getCaptionTrackIdentityKey(st);
+    const existing = signedByKey.get(key);
+    if (!existing) {
+      signedByKey.set(key, {
+        ...st,
+        candidateUrls: collectDistinctTrackUrls([rawUrl, ...(st.candidateUrls ?? [])]),
+      });
+    } else {
+      const existingUrl = existing.baseUrl ?? existing.url ?? '';
+      const preferIncoming = Boolean(
+        extractPotParamsFromUrl(rawUrl) && !extractPotParamsFromUrl(existingUrl),
+      );
+      const nextPrimary = preferIncoming ? rawUrl : existingUrl;
+      const mergedUrls = collectDistinctTrackUrls(
+        preferIncoming
+          ? [rawUrl, ...(st.candidateUrls ?? []), existingUrl, ...(existing.candidateUrls ?? [])]
+          : [existingUrl, ...(existing.candidateUrls ?? []), rawUrl, ...(st.candidateUrls ?? [])],
+      );
+      signedByKey.set(key, {
+        ...existing,
+        baseUrl: nextPrimary,
+        url: nextPrimary,
+        candidateUrls: mergedUrls,
+      });
+    }
+  }
+
+  for (const [key, track] of signedByKey.entries()) {
+    signedEntries.push({
+      track,
+      key,
+      fallbackKey: getCaptionTrackFallbackMatchKey(track),
+      hasVss: key.startsWith('vss:'),
+    });
+  }
+
+  // Count fallback-key occurrences on playerRespTracks so fallback matching only runs when unambiguous
+  const respFallbackCounts = new Map<string, number>();
+  for (const t of playerRespTracks) {
+    const fk = getCaptionTrackFallbackMatchKey(t);
+    if (fk) {
+      respFallbackCounts.set(fk, (respFallbackCounts.get(fk) ?? 0) + 1);
+    }
+  }
+
+  const usedSignedKeys = new Set<string>();
+  const merged: YoutubeCaptionTrackMeta[] = playerRespTracks.map((t) => {
+    const key = getCaptionTrackIdentityKey(t);
+    const respHasVss = key.startsWith('vss:');
+    const respFk = getCaptionTrackFallbackMatchKey(t);
+
+    let matchedSigned: YoutubeCaptionTrackMeta | undefined = signedByKey.get(key);
+    let matchedSignedKey = matchedSigned ? key : '';
+
+    // When one side omits VSS ID, match unambiguously on `lang|kind|name`
+    if (!matchedSigned && respFk && respFallbackCounts.get(respFk) === 1) {
+      const candidates = signedEntries.filter(
+        (entry) =>
+          !usedSignedKeys.has(entry.key) &&
+          entry.fallbackKey === respFk &&
+          (!respHasVss || !entry.hasVss),
+      );
+      if (candidates.length === 1) {
+        matchedSigned = candidates[0].track;
+        matchedSignedKey = candidates[0].key;
+      }
+    }
+
+    const existingUrl = t.baseUrl ?? t.url ?? '';
+    if (!matchedSigned) {
+      return {
+        ...t,
+        candidateUrls: collectDistinctTrackUrls([existingUrl, ...(t.candidateUrls ?? [])]),
+      };
+    }
+    usedSignedKeys.add(matchedSignedKey);
+    const signedUrl = matchedSigned.baseUrl ?? matchedSigned.url ?? '';
+    // Prefer live `getAudioTrack()` signed URLs first (freshest runtime `pot=`), while keeping
+    // distinct `playerResponse` URLs as bounded fallback candidates in case one fails.
+    const signedHasPot = Boolean(extractPotParamsFromUrl(signedUrl));
+    const existingHasPot = Boolean(extractPotParamsFromUrl(existingUrl));
+    const preferSigned = Boolean(
+      signedUrl && (!existingUrl || signedHasPot || !existingHasPot),
+    );
+    const orderedCandidates = collectDistinctTrackUrls(
+      preferSigned
+        ? [
+            signedUrl,
+            ...(matchedSigned.candidateUrls ?? []),
+            existingUrl,
+            ...(t.candidateUrls ?? []),
+          ]
+        : [
+            existingUrl,
+            ...(t.candidateUrls ?? []),
+            signedUrl,
+            ...(matchedSigned.candidateUrls ?? []),
+          ],
+    );
+    const primaryUrl = orderedCandidates[0] ?? (preferSigned ? signedUrl : existingUrl);
+    return {
+      ...t,
+      baseUrl: primaryUrl,
+      url: primaryUrl,
+      candidateUrls: orderedCandidates,
+    };
+  });
+
+  for (const [key, signed] of signedByKey.entries()) {
+    if (!usedSignedKeys.has(key)) {
+      merged.push(signed);
+    }
+  }
+  return merged;
 }
 
 export function createYoutubeMainController(
@@ -102,10 +583,31 @@ export function createYoutubeMainController(
   let scanPending = false;
   let destroyed = false;
   let autoFetchAttemptedForVideo = '';
-  let perfFetchFailedForVideo = '';
   let fallbackInspectedForVideo = '';
+  let fallbackTriedSignedPotForVideo = '';
+  let perfTriedSignedPotForVideo = '';
+  let unsignedHydrationRetryScheduledForVideo = '';
+  let fallbackInFlightForVideo = '';
+  let fallbackInFlightToken = 0;
+  let fallbackCooldownUntil = 0;
+  let deferredRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let deferredRetryGeneration = -1;
+  let deferredRetryAllowsUnsigned = false;
   let latestSourceTrackUrl = '';
+  let playbackGeneration = 0;
+  let selectionRevision = 0;
+  let manualOverrideForVideo = '';
+  let manualSelectedCaptionOpt: YoutubeActiveCaptionOption | null = null;
+  let lockedOriginalPrimaryLangForVideo = '';
+  let lastCaptionMenuInteractionAt = 0;
+  let captionSigBeforeMenuClick = '';
+  let lastKnownActiveCaptionSig = '';
+  let originalTrackCorrectionTriedForVideo = '';
 
+  const failedPerfUrlsForVideo = new Set<string>();
+  const failedFallbackUrlsForVideo = new Set<string>();
+  const failedDerivedBaseUrlsForVideo = new Set<string>();
+  const latestPotByVideoId = new Map<string, YoutubePotParams>();
   const capturedTracksByUrl = new Map<string, CapturedTrackRecord>();
   const stashedTracksByVideoId = new Map<
     string,
@@ -241,6 +743,52 @@ export function createYoutubeMainController(
     }
   }
 
+  function clearDeferredRetryTimer(): void {
+    if (deferredRetryTimer !== null) {
+      clearTimeout(deferredRetryTimer);
+      deferredRetryTimer = null;
+    }
+    deferredRetryGeneration = -1;
+    deferredRetryAllowsUnsigned = false;
+  }
+
+  function scheduleDeferredInitialRetry(
+    videoId: string,
+    delayMs: number,
+    retryOpts: { allowRetryNewUrls?: boolean; onlySignedPot?: boolean } = {
+      allowRetryNewUrls: true,
+    },
+  ): void {
+    if (destroyed || !subtitlesEnabled || !videoId) return;
+    const wantsAllowUnsigned = Boolean(retryOpts.allowRetryNewUrls);
+    if (
+      deferredRetryTimer !== null &&
+      deferredRetryGeneration === playbackGeneration &&
+      (!wantsAllowUnsigned || deferredRetryAllowsUnsigned)
+    ) {
+      return;
+    }
+    clearDeferredRetryTimer();
+    const targetGen = playbackGeneration;
+    deferredRetryGeneration = targetGen;
+    deferredRetryAllowsUnsigned = wantsAllowUnsigned;
+    deferredRetryTimer = setTimeout(() => {
+      deferredRetryTimer = null;
+      deferredRetryGeneration = -1;
+      deferredRetryAllowsUnsigned = false;
+      if (
+        destroyed ||
+        targetGen !== playbackGeneration ||
+        currentVideoId !== videoId ||
+        !subtitlesEnabled ||
+        hasCapturedBaseTrackForVideo(videoId)
+      ) {
+        return;
+      }
+      tryFetchInitialCaptionTrackIfMissing(videoId, retryOpts);
+    }, Math.max(20, delayMs));
+  }
+
   function promoteStashedTracksForVideo(
     videoId: string,
     broadcast = true,
@@ -255,15 +803,21 @@ export function createYoutubeMainController(
         capturedTracksByUrl.delete(key);
       }
     }
-    for (const record of stashed.values()) {
-      capturedTracksByUrl.delete(record.trackUrl);
-      capturedTracksByUrl.set(record.trackUrl, record);
-      if (!hasTranslatedTrackParam(record.trackUrl)) {
-        latestSourceTrackUrl = record.trackUrl;
-      }
-    }
-    if (broadcast) {
-      replayCapturedTracksForVideo(videoId);
+
+    // Always route promoted SPA captures through selection & `tlang` base recovery once this playback
+    // generation is active; `broadcast` controls only direct bridge message delivery.
+    const promotedRecords = Array.from(stashed.values());
+    const basePromoted = promotedRecords.filter(
+      (record) => !hasTranslatedTrackParam(record.trackUrl),
+    );
+    const tlangPromoted = promotedRecords.filter((record) =>
+      hasTranslatedTrackParam(record.trackUrl),
+    );
+    for (const record of [...basePromoted, ...tlangPromoted]) {
+      ingestActiveVideoRecord(record, {
+        fromInternalFallback: false,
+        suppressDirectBroadcast: !broadcast,
+      });
     }
     return true;
   }
@@ -298,11 +852,28 @@ export function createYoutubeMainController(
   ): void {
     if (!nextVideoId) return;
     if (nextVideoId !== currentVideoId) {
+      playbackGeneration += 1;
+      selectionRevision += 1;
+      clearDeferredRetryTimer();
       currentVideoId = nextVideoId;
       autoFetchAttemptedForVideo = '';
-      perfFetchFailedForVideo = '';
       fallbackInspectedForVideo = '';
+      fallbackTriedSignedPotForVideo = '';
+      perfTriedSignedPotForVideo = '';
+      unsignedHydrationRetryScheduledForVideo = '';
+      fallbackInFlightForVideo = '';
+      fallbackCooldownUntil = 0;
       latestSourceTrackUrl = '';
+      manualOverrideForVideo = '';
+      manualSelectedCaptionOpt = null;
+      lockedOriginalPrimaryLangForVideo = '';
+      lastCaptionMenuInteractionAt = 0;
+      captionSigBeforeMenuClick = '';
+      lastKnownActiveCaptionSig = '';
+      originalTrackCorrectionTriedForVideo = '';
+      failedPerfUrlsForVideo.clear();
+      failedFallbackUrlsForVideo.clear();
+      failedDerivedBaseUrlsForVideo.clear();
       for (const [key, existing] of capturedTracksByUrl.entries()) {
         if (existing.videoId !== nextVideoId) {
           capturedTracksByUrl.delete(key);
@@ -324,9 +895,801 @@ export function createYoutubeMainController(
     );
   }
 
-  function handleCapturedTimedText(trackUrl: string, rawBody: string): boolean {
+  function rememberPotForVideo(videoId: string, urlLike: string): void {
+    if (!videoId || !urlLike) return;
+    const pageOrigin = win.location?.origin || 'https://www.youtube.com';
+    if (!isAllowedYoutubeTimedTextUrl(urlLike, videoId, pageOrigin)) return;
+    const potParams = extractPotParamsFromUrl(urlLike);
+    if (!potParams) return;
+    if (latestPotByVideoId.has(videoId)) {
+      latestPotByVideoId.delete(videoId);
+    } else if (latestPotByVideoId.size >= MAX_STASHED_VIDEOS) {
+      const oldest = latestPotByVideoId.keys().next().value;
+      if (oldest !== undefined) {
+        latestPotByVideoId.delete(oldest);
+      }
+    }
+    latestPotByVideoId.set(videoId, potParams);
+  }
+
+  function attachPotToTrackUrl(
+    rawTrackUrl: string,
+    videoId: string,
+    overridePot?: YoutubePotParams | null,
+  ): string {
+    const pageOrigin = win.location?.origin || 'https://www.youtube.com';
+    if (!isAllowedYoutubeTimedTextUrl(rawTrackUrl, videoId, pageOrigin)) {
+      return '';
+    }
+    const urlObj = new URL(rawTrackUrl, pageOrigin);
+    if (!urlObj.searchParams.get('fmt')) {
+      urlObj.searchParams.set('fmt', 'json3');
+    }
+    if (!urlObj.searchParams.get('pot')) {
+      const potParams = overridePot ?? latestPotByVideoId.get(videoId);
+      if (potParams?.pot) {
+        urlObj.searchParams.set('pot', potParams.pot);
+        if (potParams.potc && !urlObj.searchParams.get('potc')) {
+          urlObj.searchParams.set('potc', potParams.potc);
+        }
+      }
+    }
+    const finalUrl = urlObj.toString();
+    return isAllowedYoutubeTimedTextUrl(finalUrl, videoId, pageOrigin)
+      ? finalUrl
+      : '';
+  }
+
+  function isResponseSafeForVideo(res: Response, videoId: string): boolean {
+    if (!res || !res.ok) return false;
+    if (res.url) {
+      const pageOrigin = win.location?.origin || 'https://www.youtube.com';
+      if (!isAllowedYoutubeTimedTextUrl(res.url, videoId, pageOrigin)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function hasCapturedBaseTrackForVideo(videoId: string): boolean {
+    if (!videoId) return false;
+    for (const rec of capturedTracksByUrl.values()) {
+      if (rec.videoId === videoId && !hasTranslatedTrackParam(rec.trackUrl)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getActiveCaptionOptionFromPlayer(
+    moviePlayer: YtPlayerElement | null,
+  ): YoutubeActiveCaptionOption | null {
+    try {
+      const rawOpt = moviePlayer?.getOption?.('captions', 'track');
+      if (rawOpt && typeof rawOpt === 'object') {
+        return rawOpt as YoutubeActiveCaptionOption;
+      }
+    } catch {
+      // Ignore player option read failures
+    }
+    return null;
+  }
+
+  function getCaptionOptionSignature(
+    opt: YoutubeActiveCaptionOption | null,
+  ): string {
+    if (!opt) return '';
+    const vss = String(opt.vss_id ?? opt.vssId ?? '').trim().toLowerCase();
+    const lang = normalizeYoutubeLangTag(opt.languageCode ?? opt.language_code);
+    const kind = String(opt.kind ?? '').trim().toLowerCase();
+    if (!vss && !lang) return '';
+    return `${vss}|${lang}|${kind}`;
+  }
+
+  function doesTrackUrlMatchCaptionOption(
+    trackUrl: string,
+    opt: YoutubeActiveCaptionOption | null,
+  ): boolean {
+    if (!trackUrl || !opt) return false;
+    let urlVss = '';
+    let urlLang = '';
+    let urlKind = '';
+    let urlName = '';
+    try {
+      const parsed = new URL(trackUrl, 'https://www.youtube.com');
+      urlVss = (
+        parsed.searchParams.get('vss_id') ??
+        parsed.searchParams.get('vssId') ??
+        ''
+      )
+        .trim()
+        .toLowerCase();
+      urlLang = normalizeYoutubeLangTag(parsed.searchParams.get('lang'));
+      urlKind = (parsed.searchParams.get('kind') ?? '').trim().toLowerCase();
+      urlName = (parsed.searchParams.get('name') ?? '').trim();
+    } catch {
+      return false;
+    }
+
+    const optVss = String(opt.vss_id ?? opt.vssId ?? '').trim().toLowerCase();
+    const optLang = normalizeYoutubeLangTag(
+      opt.languageCode ?? opt.language_code ?? optVss,
+    );
+    const optKind = String(opt.kind ?? '').trim().toLowerCase();
+    const optIsAsr = optKind === 'asr' || optVss.startsWith('a.');
+    const urlIsAsr = urlKind === 'asr' || urlVss.startsWith('a.');
+
+    if (optVss && urlVss) {
+      return optVss === urlVss;
+    }
+    if (optIsAsr !== urlIsAsr) {
+      return false;
+    }
+    if (optLang && urlLang && optLang !== urlLang) {
+      return false;
+    }
+    if (!optLang && !optVss) return false;
+    const optName = String(
+      (opt as { name?: string }).name ?? '',
+    ).trim();
+    if (optName && urlName && optName !== urlName) {
+      return false;
+    }
+    return Boolean(optLang && urlLang && optLang === urlLang);
+  }
+
+  function getPlayerResponseForVideo(
+    moviePlayer: YtPlayerElement | null,
+    videoId: string,
+  ): YoutubePlayerResponseShape | null {
+    let playerResp: YoutubePlayerResponseShape | undefined;
+    try {
+      playerResp =
+        moviePlayer?.getPlayerResponse?.() ??
+        (
+          win as Window & {
+            ytInitialPlayerResponse?: YoutubePlayerResponseShape;
+          }
+        ).ytInitialPlayerResponse;
+    } catch {
+      playerResp = undefined;
+    }
+    if (!playerResp) return null;
+    if (
+      videoId &&
+      playerResp.videoDetails?.videoId &&
+      playerResp.videoDetails.videoId !== videoId
+    ) {
+      return null;
+    }
+    return playerResp;
+  }
+
+  function resolveOriginalAudioContext(
+    moviePlayer: YtPlayerElement | null,
+    playerResp: YoutubePlayerResponseShape | null,
+    videoId: string,
+  ): YoutubeOriginalAudioContext {
+    let originalLang = '';
+    let originalAudioTrackId = '';
+    let defaultCaptionTrackIndex: number | null = null;
+    let serverDefaultVssId = '';
+    let serverDefaultLang = '';
+    const signedTracks: YoutubeCaptionTrackMeta[] = [];
+    const dubbedAudioTrackIds = new Set<string>();
+
+    // 1. Collect signed `pot=` caption track URLs & live audio track evidence from player APIs
+    const playerAudioObjects: unknown[] = [];
+    try {
+      const activeAudio = moviePlayer?.getAudioTrack?.();
+      if (activeAudio) playerAudioObjects.push(activeAudio);
+    } catch {
+      // Ignore player audio API errors
+    }
+    try {
+      const availAudio = moviePlayer?.getAvailableAudioTracks?.();
+      if (Array.isArray(availAudio)) {
+        for (const item of availAudio) {
+          playerAudioObjects.push(item);
+        }
+      }
+    } catch {
+      // Ignore player available audio API errors
+    }
+
+    let playerExplicitOriginal: { id: string; lang: string } | null = null;
+    let playerDefaultNonDubbed: { id: string; lang: string } | null = null;
+    for (const rawAudio of playerAudioObjects) {
+      const desc = extractAudioTrackDescriptor(rawAudio, videoId);
+      if (!desc) continue;
+      for (const ct of desc.captionTracks) {
+        signedTracks.push(ct);
+        if (videoId && ct.url) {
+          rememberPotForVideo(videoId, ct.url);
+        }
+      }
+      if (desc.isAutoDubbed) {
+        if (desc.id) dubbedAudioTrackIds.add(desc.id.toLowerCase());
+        continue;
+      }
+      const descLang = normalizeYoutubeLangTag(desc.id);
+      if (!descLang) continue;
+      if (desc.isOriginalHint && !playerExplicitOriginal) {
+        playerExplicitOriginal = { id: desc.id, lang: descLang };
+      } else if (desc.isDefault && !playerDefaultNonDubbed) {
+        playerDefaultNonDubbed = { id: desc.id, lang: descLang };
+      }
+    }
+
+    // 2. Inspect `streamingData.adaptiveFormats` for explicit original vs dubbed audio tracks
+    let adaptiveExplicitOriginal: { id: string; lang: string } | null = null;
+    let adaptiveDefaultNonDubbed: { id: string; lang: string } | null = null;
+    const adaptiveFormats = playerResp?.streamingData?.adaptiveFormats;
+    if (Array.isArray(adaptiveFormats)) {
+      for (const fmt of adaptiveFormats) {
+        if (!fmt || typeof fmt !== 'object') continue;
+        const mime = String(fmt.mimeType ?? '').toLowerCase();
+        if (mime && !mime.startsWith('audio/')) continue;
+        const audioTrack = fmt.audioTrack;
+        const trackId = String(audioTrack?.id ?? '').trim();
+        const displayName = String(audioTrack?.displayName ?? '').trim();
+        const xtagsBlob = `${fmt.xtags ?? ''} ${fmt.url ?? ''}`;
+        const isDubbedAuto =
+          /dubbed-auto|acont(?:=|%3d)dubbed/i.test(xtagsBlob) ||
+          /\bauto-?dubbed\b/i.test(displayName);
+        if (isDubbedAuto) {
+          if (trackId) dubbedAudioTrackIds.add(trackId.toLowerCase());
+          continue;
+        }
+        if (trackId && dubbedAudioTrackIds.has(trackId.toLowerCase())) {
+          continue;
+        }
+
+        const lang = normalizeYoutubeLangTag(trackId);
+        if (!lang) continue;
+        const isExplicitOriginal =
+          /acont(?:=|%3d)original/i.test(xtagsBlob) ||
+          /\boriginal\b|原声|原音|オリジナル|원본/i.test(displayName);
+        if (isExplicitOriginal && !adaptiveExplicitOriginal) {
+          adaptiveExplicitOriginal = { id: trackId, lang };
+        } else if (audioTrack?.audioIsDefault && !adaptiveDefaultNonDubbed) {
+          adaptiveDefaultNonDubbed = { id: trackId, lang };
+        }
+      }
+    }
+
+    // Re-filter adaptive default against all collected dub IDs (in case dub marker appeared on a later format)
+    if (
+      adaptiveDefaultNonDubbed &&
+      dubbedAudioTrackIds.has(adaptiveDefaultNonDubbed.id.toLowerCase())
+    ) {
+      adaptiveDefaultNonDubbed = null;
+    }
+
+    // Rank explicit original-audio evidence strictly above default indices
+    const chosenExplicit = adaptiveExplicitOriginal ?? playerExplicitOriginal;
+    if (chosenExplicit) {
+      originalAudioTrackId = chosenExplicit.id;
+      originalLang = chosenExplicit.lang;
+    } else if (adaptiveDefaultNonDubbed) {
+      originalAudioTrackId = adaptiveDefaultNonDubbed.id;
+      originalLang = adaptiveDefaultNonDubbed.lang;
+    }
+
+    // 3. Inspect `captions.playerCaptionsTracklistRenderer.audioTracks` (excluding known dubbed IDs)
+    const capRenderer = playerResp?.captions?.playerCaptionsTracklistRenderer;
+    const capAudioTracks = capRenderer?.audioTracks;
+    if (Array.isArray(capAudioTracks) && capAudioTracks.length > 0) {
+      const isDubbedTrackId = (rawId?: string): boolean =>
+        Boolean(rawId && dubbedAudioTrackIds.has(rawId.trim().toLowerCase()));
+
+      let matchedAudioTrack: YoutubePlayerAudioTrackMeta | undefined;
+      if (originalAudioTrackId) {
+        matchedAudioTrack = capAudioTracks.find(
+          (at) => at?.audioTrackId === originalAudioTrackId,
+        );
+      }
+      if (!matchedAudioTrack) {
+        const defaultIdx = capRenderer?.defaultAudioTrackIndex;
+        const defaultCandidate =
+          typeof defaultIdx === 'number' &&
+          Number.isInteger(defaultIdx) &&
+          defaultIdx >= 0 &&
+          defaultIdx < capAudioTracks.length
+            ? capAudioTracks[defaultIdx]
+            : undefined;
+        if (defaultCandidate && !isDubbedTrackId(defaultCandidate.audioTrackId)) {
+          matchedAudioTrack = defaultCandidate;
+        } else {
+          matchedAudioTrack = capAudioTracks.find(
+            (at) => Boolean(at?.audioTrackId) && !isDubbedTrackId(at?.audioTrackId),
+          );
+        }
+      }
+      if (matchedAudioTrack) {
+        if (!originalLang && matchedAudioTrack.audioTrackId) {
+          originalLang = normalizeYoutubeLangTag(matchedAudioTrack.audioTrackId);
+        }
+        if (
+          typeof matchedAudioTrack.defaultCaptionTrackIndex === 'number' &&
+          Number.isInteger(matchedAudioTrack.defaultCaptionTrackIndex) &&
+          matchedAudioTrack.defaultCaptionTrackIndex >= 0
+        ) {
+          defaultCaptionTrackIndex = matchedAudioTrack.defaultCaptionTrackIndex;
+        }
+      }
+    }
+
+    if (!originalLang && playerDefaultNonDubbed) {
+      originalLang = playerDefaultNonDubbed.lang;
+    }
+
+    // 4. Inspect `moviePlayer.getOption('captions', 'serverDefaultTrack')` strictly as caption fallback
+    //    (never promoted to `originalLang` since it represents caption preference, not spoken audio).
+    try {
+      const rawServerDefault = moviePlayer?.getOption?.(
+        'captions',
+        'serverDefaultTrack',
+      );
+      if (rawServerDefault && typeof rawServerDefault === 'object') {
+        const opt = rawServerDefault as YoutubeActiveCaptionOption;
+        serverDefaultVssId = String(opt.vss_id ?? opt.vssId ?? '').trim();
+        serverDefaultLang = normalizeYoutubeLangTag(
+          opt.languageCode ?? opt.language_code ?? serverDefaultVssId,
+        );
+      }
+    } catch {
+      // Ignore serverDefaultTrack inspection failures
+    }
+
+    return {
+      originalLang,
+      originalPrimaryLang: extractPrimaryYoutubeLang(originalLang),
+      defaultCaptionTrackIndex,
+      serverDefaultVssId,
+      serverDefaultLang,
+      signedTracks,
+    };
+  }
+
+  function commitCapturedRecord(
+    record: CapturedTrackRecord,
+    commitOptions: { suppressDirectBroadcast?: boolean } = {},
+  ): void {
+    // Prune tracks from older videos and refresh LRU/selection order
+    for (const [key, existing] of capturedTracksByUrl.entries()) {
+      if (existing.videoId !== record.videoId) {
+        capturedTracksByUrl.delete(key);
+      }
+    }
+    capturedTracksByUrl.delete(record.trackUrl);
+    capturedTracksByUrl.set(record.trackUrl, record);
+    if (!hasTranslatedTrackParam(record.trackUrl)) {
+      latestSourceTrackUrl = record.trackUrl;
+      // Invalidate any older in-flight automatic fallback/recovery work once a base source commits
+      selectionRevision += 1;
+    }
+
+    if (!commitOptions.suppressDirectBroadcast) {
+      postBridgeMessage({
+        source: BRAND.ytBridgeSourceMain,
+        type: 'caption-track-captured',
+        videoId: record.videoId,
+        langCode: record.langCode,
+        trackUrl: record.trackUrl,
+        events: record.events,
+      });
+    }
+  }
+
+  function buildTrackFetchCandidates(
+    track: YoutubeCaptionTrackMeta | undefined,
+    videoId: string,
+    overridePot?: YoutubePotParams | null,
+    failedSet?: ReadonlySet<string>,
+  ): string[] {
+    if (!track) return [];
+    const rawList = collectDistinctTrackUrls([
+      ...(track.candidateUrls ?? []),
+      track.baseUrl,
+      track.url,
+    ]);
+    const candidates: string[] = [];
+    for (const rawUrl of rawList) {
+      const safeUrl = attachPotToTrackUrl(rawUrl, videoId, overridePot);
+      if (!safeUrl) continue;
+      if (failedSet?.has(safeUrl)) continue;
+      if (!candidates.includes(safeUrl)) {
+        candidates.push(safeUrl);
+      }
+    }
+    return candidates;
+  }
+
+  function tryRecoverBaseTrackFromTlang(
+    videoId: string,
+    tlangUrl: string,
+  ): void {
+    if (
+      destroyed ||
+      !subtitlesEnabled ||
+      !originalFetchRef ||
+      hasCapturedBaseTrackForVideo(videoId)
+    ) {
+      return;
+    }
+    const pageOrigin = win.location?.origin || 'https://www.youtube.com';
+    const tlangPot = extractPotParamsFromUrl(tlangUrl);
+
+    const candidates: string[] = [];
+    const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
+    const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
+    const originalCtx = resolveOriginalAudioContext(moviePlayer, playerResp, videoId);
+    const mergedTracks = mergePlayerCaptionTracks(
+      playerResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [],
+      originalCtx.signedTracks,
+    );
+    const tlangBasePrimary = extractPrimaryYoutubeLang(
+      extractBaseLangFromTimedTextUrl(tlangUrl),
+    );
+    if (
+      manualOverrideForVideo !== videoId &&
+      originalCtx.originalPrimaryLang &&
+      tlangBasePrimary &&
+      originalCtx.originalPrimaryLang !== tlangBasePrimary &&
+      mergedTracks.length > 0
+    ) {
+      const preferredOrig = selectPreferredPlayerCaptionTrack(
+        mergedTracks,
+        null,
+        originalCtx,
+        false,
+      );
+      for (const c of buildTrackFetchCandidates(
+        preferredOrig,
+        videoId,
+        tlangPot,
+        failedDerivedBaseUrlsForVideo,
+      )) {
+        candidates.push(c);
+      }
+    }
+
+    const strippedUrl = deriveBaseTimedTextUrlFromTlang(
+      tlangUrl,
+      pageOrigin,
+      videoId,
+    );
+    if (
+      strippedUrl &&
+      !failedDerivedBaseUrlsForVideo.has(strippedUrl) &&
+      !candidates.includes(strippedUrl)
+    ) {
+      candidates.push(strippedUrl);
+    }
+
+    if (candidates.length === 0) return;
+
+    const reqGen = playbackGeneration;
+    const reqSelRev = selectionRevision;
+
+    void (async () => {
+      for (const candidateUrl of candidates) {
+        if (
+          destroyed ||
+          reqGen !== playbackGeneration ||
+          reqSelRev !== selectionRevision ||
+          hasCapturedBaseTrackForVideo(videoId)
+        ) {
+          return;
+        }
+        if (failedDerivedBaseUrlsForVideo.has(candidateUrl)) continue;
+        failedDerivedBaseUrlsForVideo.add(candidateUrl);
+
+        try {
+          const res = await originalFetchRef(candidateUrl, {
+            credentials: 'include',
+            redirect: 'error',
+          });
+          if (
+            destroyed ||
+            reqGen !== playbackGeneration ||
+            reqSelRev !== selectionRevision ||
+            hasCapturedBaseTrackForVideo(videoId)
+          ) {
+            return;
+          }
+          if (!isResponseSafeForVideo(res, videoId)) {
+            continue;
+          }
+          const bodyText = await res.text();
+          if (
+            destroyed ||
+            reqGen !== playbackGeneration ||
+            reqSelRev !== selectionRevision ||
+            hasCapturedBaseTrackForVideo(videoId)
+          ) {
+            return;
+          }
+          if (
+            bodyText &&
+            bodyText.trim() &&
+            handleCapturedTimedText(candidateUrl, bodyText, {
+              fromInternalFallback: true,
+              expectedGeneration: reqGen,
+              expectedSelectionRevision: reqSelRev,
+            })
+          ) {
+            return;
+          }
+        } catch {
+          // Advance to next candidate URL (e.g. stripped base URL) on network/body error
+          continue;
+        }
+      }
+    })();
+  }
+
+  function ingestActiveVideoRecord(
+    record: CapturedTrackRecord,
+    captureOptions: {
+      fromInternalFallback?: boolean;
+      lockOriginalPrimary?: string;
+      suppressDirectBroadcast?: boolean;
+    } = {},
+  ): boolean {
+    const { videoId, langCode, trackUrl } = record;
+    const isTlang = hasTranslatedTrackParam(trackUrl);
+    if (isTlang) {
+      commitCapturedRecord(record, {
+        suppressDirectBroadcast: captureOptions.suppressDirectBroadcast,
+      });
+      if (!captureOptions.fromInternalFallback) {
+        tryRecoverBaseTrackFromTlang(videoId, trackUrl);
+      }
+      return true;
+    }
+
+    // If user recently changed the subtitle track in YouTube's settings menu (verified by active caption option change
+    // AND matching this captured track's identity), treat this capture as an explicit per-video manual choice.
+    const recentlyInteractedWithMenu =
+      lastCaptionMenuInteractionAt > 0 &&
+      Date.now() - lastCaptionMenuInteractionAt <=
+        MANUAL_CAPTION_INTERACTION_WINDOW_MS;
+    if (!captureOptions.fromInternalFallback && recentlyInteractedWithMenu) {
+      const mpForManual = doc.getElementById('movie_player') as YtPlayerElement | null;
+      const liveOpt = getActiveCaptionOptionFromPlayer(mpForManual);
+      const liveSig = getCaptionOptionSignature(liveOpt);
+      if (
+        liveSig &&
+        liveSig !== captionSigBeforeMenuClick &&
+        doesTrackUrlMatchCaptionOption(trackUrl, liveOpt)
+      ) {
+        manualOverrideForVideo = videoId;
+        manualSelectedCaptionOpt = liveOpt;
+        lockedOriginalPrimaryLangForVideo = '';
+        selectionRevision += 1;
+        lastKnownActiveCaptionSig = liveSig;
+      }
+    }
+
+    // Enforce an active per-video manual selection against late non-matching native or internal captures
+    if (
+      manualOverrideForVideo === videoId &&
+      manualSelectedCaptionOpt &&
+      !doesTrackUrlMatchCaptionOption(trackUrl, manualSelectedCaptionOpt)
+    ) {
+      const mpNow = doc.getElementById('movie_player') as YtPlayerElement | null;
+      const liveOptNow = getActiveCaptionOptionFromPlayer(mpNow);
+      const liveSigNow = getCaptionOptionSignature(liveOptNow);
+      if (
+        !captureOptions.fromInternalFallback &&
+        liveOptNow &&
+        liveSigNow &&
+        liveSigNow !== getCaptionOptionSignature(manualSelectedCaptionOpt) &&
+        doesTrackUrlMatchCaptionOption(trackUrl, liveOptNow)
+      ) {
+        manualSelectedCaptionOpt = liveOptNow;
+        lastKnownActiveCaptionSig = liveSigNow;
+      } else {
+        return true;
+      }
+    }
+
+    const capturedPrimary = extractPrimaryYoutubeLang(langCode);
+
+    // If an original-language source is already locked for this video (and user hasn't manually changed track),
+    // prevent repeat automatic/sticky foreign captures (or late internal fallbacks) from overwriting it.
+    if (
+      manualOverrideForVideo !== videoId &&
+      lockedOriginalPrimaryLangForVideo &&
+      capturedPrimary &&
+      capturedPrimary !== lockedOriginalPrimaryLangForVideo &&
+      hasCapturedBaseTrackForVideo(videoId)
+    ) {
+      return true;
+    }
+
+    // Smart original-audio-language following: if YouTube's cross-video sticky language or Auto-dubbed
+    // loaded a foreign track on a fresh video (before any manual user selection on this video),
+    // automatically fetch the video's true original-language caption track using our fresh `pot=` token.
+    if (
+      !captureOptions.fromInternalFallback &&
+      subtitlesEnabled &&
+      originalFetchRef &&
+      manualOverrideForVideo !== videoId &&
+      originalTrackCorrectionTriedForVideo !== videoId
+    ) {
+      const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
+      const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
+      const originalCtx = resolveOriginalAudioContext(
+        moviePlayer,
+        playerResp,
+        videoId,
+      );
+      if (
+        originalCtx.originalPrimaryLang &&
+        capturedPrimary &&
+        originalCtx.originalPrimaryLang === capturedPrimary
+      ) {
+        lockedOriginalPrimaryLangForVideo = originalCtx.originalPrimaryLang;
+      } else if (
+        originalCtx.originalPrimaryLang &&
+        capturedPrimary &&
+        originalCtx.originalPrimaryLang !== capturedPrimary
+      ) {
+        const mergedTracks = mergePlayerCaptionTracks(
+          playerResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks ??
+            [],
+          originalCtx.signedTracks,
+        );
+        const preferredOrig = selectPreferredPlayerCaptionTrack(
+          mergedTracks,
+          null,
+          originalCtx,
+          false,
+        );
+        const preferredPrimary = extractPrimaryYoutubeLang(
+          preferredOrig?.languageCode ??
+            preferredOrig?.vssId ??
+            extractBaseLangFromTimedTextUrl(
+              preferredOrig?.baseUrl ?? preferredOrig?.url ?? '',
+            ),
+        );
+        const origCandidates =
+          preferredPrimary === originalCtx.originalPrimaryLang
+            ? buildTrackFetchCandidates(
+                preferredOrig,
+                videoId,
+                extractPotParamsFromUrl(trackUrl),
+              )
+            : [];
+        if (origCandidates.length > 0) {
+          originalTrackCorrectionTriedForVideo = videoId;
+          const reqGen = playbackGeneration;
+          const reqSelRev = selectionRevision;
+          const targetOrigPrimary = originalCtx.originalPrimaryLang;
+
+          void (async () => {
+            for (const candidateUrl of origCandidates) {
+              if (
+                destroyed ||
+                reqGen !== playbackGeneration ||
+                reqSelRev !== selectionRevision ||
+                manualOverrideForVideo === videoId
+              ) {
+                return;
+              }
+              try {
+                const res = await originalFetchRef(candidateUrl, {
+                  credentials: 'include',
+                  redirect: 'error',
+                });
+                if (
+                  destroyed ||
+                  reqGen !== playbackGeneration ||
+                  reqSelRev !== selectionRevision ||
+                  manualOverrideForVideo === videoId
+                ) {
+                  return;
+                }
+                if (!isResponseSafeForVideo(res, videoId)) {
+                  continue;
+                }
+                const origBody = await res.text();
+                if (
+                  destroyed ||
+                  reqGen !== playbackGeneration ||
+                  reqSelRev !== selectionRevision ||
+                  manualOverrideForVideo === videoId
+                ) {
+                  return;
+                }
+                if (
+                  origBody &&
+                  origBody.trim() &&
+                  handleCapturedTimedText(candidateUrl, origBody, {
+                    fromInternalFallback: true,
+                    expectedGeneration: reqGen,
+                    expectedSelectionRevision: reqSelRev,
+                    lockOriginalPrimary: targetOrigPrimary,
+                  })
+                ) {
+                  return;
+                }
+              } catch {
+                continue;
+              }
+            }
+            // Fallback to the originally captured track only if still on the exact same video & selection revision
+            if (
+              !destroyed &&
+              reqGen === playbackGeneration &&
+              reqSelRev === selectionRevision &&
+              manualOverrideForVideo !== videoId
+            ) {
+              commitCapturedRecord(record);
+            }
+          })();
+          return true;
+        }
+      }
+    }
+
+    if (captureOptions.lockOriginalPrimary && manualOverrideForVideo !== videoId) {
+      lockedOriginalPrimaryLangForVideo = captureOptions.lockOriginalPrimary;
+    } else if (
+      captureOptions.fromInternalFallback &&
+      manualOverrideForVideo !== videoId &&
+      !lockedOriginalPrimaryLangForVideo &&
+      capturedPrimary
+    ) {
+      const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
+      const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
+      const originalCtx = resolveOriginalAudioContext(
+        moviePlayer,
+        playerResp,
+        videoId,
+      );
+      if (
+        originalCtx.originalPrimaryLang &&
+        originalCtx.originalPrimaryLang === capturedPrimary
+      ) {
+        lockedOriginalPrimaryLangForVideo = originalCtx.originalPrimaryLang;
+      }
+    }
+
+    commitCapturedRecord(record, {
+      suppressDirectBroadcast: captureOptions.suppressDirectBroadcast,
+    });
+    return true;
+  }
+
+  function handleCapturedTimedText(
+    trackUrl: string,
+    rawBody: string,
+    captureOptions: {
+      fromInternalFallback?: boolean;
+      expectedGeneration?: number;
+      expectedSelectionRevision?: number;
+      lockOriginalPrimary?: string;
+    } = {},
+  ): boolean {
     if (destroyed || !rawBody) return false;
-    const events = parseYoutubeTimedTextPayload(rawBody);
+    if (
+      captureOptions.expectedGeneration !== undefined &&
+      captureOptions.expectedGeneration !== playbackGeneration
+    ) {
+      return false;
+    }
+    if (
+      captureOptions.expectedSelectionRevision !== undefined &&
+      captureOptions.expectedSelectionRevision !== selectionRevision
+    ) {
+      return false;
+    }
+
+    const events = parseUsableYoutubeTimedTextEvents(rawBody);
     if (events.length === 0) return false;
 
     const trackVideoId = extractYoutubeVideoId(trackUrl);
@@ -334,6 +1697,8 @@ export function createYoutubeMainController(
 
     const videoId = trackVideoId || activeVideoId;
     if (!videoId) return false;
+
+    rememberPotForVideo(videoId, trackUrl);
 
     const langCode = extractLangFromTimedTextUrl(trackUrl);
     const record: CapturedTrackRecord = {
@@ -349,27 +1714,7 @@ export function createYoutubeMainController(
       return true;
     }
 
-    // Prune tracks from older videos and refresh LRU/selection order
-    for (const [key, existing] of capturedTracksByUrl.entries()) {
-      if (existing.videoId !== videoId) {
-        capturedTracksByUrl.delete(key);
-      }
-    }
-    capturedTracksByUrl.delete(trackUrl);
-    capturedTracksByUrl.set(trackUrl, record);
-    if (!hasTranslatedTrackParam(trackUrl)) {
-      latestSourceTrackUrl = trackUrl;
-    }
-
-    postBridgeMessage({
-      source: BRAND.ytBridgeSourceMain,
-      type: 'caption-track-captured',
-      videoId,
-      langCode,
-      trackUrl,
-      events,
-    });
-    return true;
+    return ingestActiveVideoRecord(record, captureOptions);
   }
 
   function installNetworkHooks(): void {
@@ -414,8 +1759,21 @@ export function createYoutubeMainController(
     const XhrProto = (win as Window & typeof globalThis).XMLHttpRequest?.prototype;
     if (XhrProto) {
       const xhrUrls = new WeakMap<XMLHttpRequest, string>();
+      const xhrCleanupFns = new WeakMap<XMLHttpRequest, () => void>();
       const origOpen = XhrProto.open;
       const origSend = XhrProto.send;
+
+      const clearXhrListeners = (xhr: XMLHttpRequest) => {
+        const detach = xhrCleanupFns.get(xhr);
+        if (detach) {
+          xhrCleanupFns.delete(xhr);
+          try {
+            detach();
+          } catch {
+            // Ignore detach failure
+          }
+        }
+      };
 
       const hookedOpen = function marginHookedOpen(
         this: XMLHttpRequest,
@@ -425,6 +1783,7 @@ export function createYoutubeMainController(
         username?: string | null,
         password?: string | null,
       ): void {
+        clearXhrListeners(this);
         try {
           xhrUrls.set(this, typeof url === 'string' ? url : String(url));
         } catch {
@@ -437,28 +1796,57 @@ export function createYoutubeMainController(
         this: XMLHttpRequest,
         body?: Document | XMLHttpRequestBodyInit | null,
       ): void {
+        clearXhrListeners(this);
         const trackedUrl = xhrUrls.get(this) ?? '';
         if (isTimedTextUrl(trackedUrl)) {
-          this.addEventListener(
-            'load',
-            () => {
-              try {
-                if (this.responseType === '' || this.responseType === 'text') {
-                  if (this.responseText) {
-                    handleCapturedTimedText(trackedUrl, this.responseText);
-                  }
-                } else if (this.responseType === 'json' && this.response) {
-                  handleCapturedTimedText(
-                    trackedUrl,
-                    JSON.stringify(this.response),
-                  );
+          let active = true;
+          const onLoad = () => {
+            if (!active) return;
+            cleanup();
+            try {
+              if (this.responseType === '' || this.responseType === 'text') {
+                if (this.responseText) {
+                  handleCapturedTimedText(trackedUrl, this.responseText);
                 }
-              } catch {
-                // Ignore XHR inspect failures
+              } else if (this.responseType === 'json' && this.response) {
+                handleCapturedTimedText(
+                  trackedUrl,
+                  JSON.stringify(this.response),
+                );
+              } else if (
+                this.responseType === 'document' &&
+                this.responseXML &&
+                typeof XMLSerializer !== 'undefined'
+              ) {
+                handleCapturedTimedText(
+                  trackedUrl,
+                  new XMLSerializer().serializeToString(this.responseXML),
+                );
+              } else if (
+                this.responseType === 'arraybuffer' &&
+                this.response instanceof ArrayBuffer &&
+                typeof TextDecoder !== 'undefined'
+              ) {
+                handleCapturedTimedText(
+                  trackedUrl,
+                  new TextDecoder('utf-8').decode(this.response),
+                );
               }
-            },
-            { once: true },
-          );
+            } catch {
+              // Ignore XHR inspect failures
+            }
+          };
+          const cleanup = () => {
+            active = false;
+            this.removeEventListener('load', onLoad);
+            this.removeEventListener('loadend', cleanup);
+            if (xhrCleanupFns.get(this) === cleanup) {
+              xhrCleanupFns.delete(this);
+            }
+          };
+          xhrCleanupFns.set(this, cleanup);
+          this.addEventListener('load', onLoad, { once: true });
+          this.addEventListener('loadend', cleanup, { once: true });
         }
         origSend.call(this, body);
       };
@@ -478,6 +1866,7 @@ export function createYoutubeMainController(
   }
 
   function findRecentPerformanceTimedTextUrl(videoId: string): string {
+    let fallbackTlangDerivedWithPot = '';
     let fallbackWithoutPot = '';
     try {
       const entries = win.performance?.getEntriesByType?.('resource');
@@ -490,16 +1879,35 @@ export function createYoutubeMainController(
           const parsed = new URL(rawName, pageOrigin);
           if (parsed.origin !== pageOrigin) continue;
           if (
-            isTimedTextUrl(parsed.href) &&
-            extractYoutubeVideoId(parsed.href) === videoId &&
-            !hasTranslatedTrackParam(parsed.href)
+            !isTimedTextUrl(parsed.href) ||
+            extractYoutubeVideoId(parsed.href) !== videoId
           ) {
-            if (parsed.searchParams.get('pot')) {
-              return rawName;
+            continue;
+          }
+          rememberPotForVideo(videoId, rawName);
+
+          if (hasTranslatedTrackParam(parsed.href)) {
+            if (parsed.searchParams.get('pot') && !fallbackTlangDerivedWithPot) {
+              const derived = deriveBaseTimedTextUrlFromTlang(
+                rawName,
+                pageOrigin,
+                videoId,
+              );
+              if (derived && !failedPerfUrlsForVideo.has(derived)) {
+                fallbackTlangDerivedWithPot = derived;
+              }
             }
-            if (!fallbackWithoutPot) {
-              fallbackWithoutPot = rawName;
-            }
+            continue;
+          }
+
+          if (failedPerfUrlsForVideo.has(rawName)) {
+            continue;
+          }
+          if (parsed.searchParams.get('pot')) {
+            return rawName;
+          }
+          if (!fallbackWithoutPot) {
+            fallbackWithoutPot = rawName;
           }
         } catch {
           continue;
@@ -508,208 +1916,615 @@ export function createYoutubeMainController(
     } catch {
       // Ignore performance inspection errors
     }
-    return fallbackWithoutPot;
+    return fallbackTlangDerivedWithPot || fallbackWithoutPot;
   }
 
   function selectPreferredPlayerCaptionTrack(
     tracks: readonly YoutubeCaptionTrackMeta[],
     activeOption: YoutubeActiveCaptionOption | null | undefined,
+    originalCtx?: YoutubeOriginalAudioContext | null,
+    hasManualOverride = false,
   ): YoutubeCaptionTrackMeta | undefined {
-    const validTracks = tracks.filter((t) => Boolean(t?.baseUrl));
+    const validTracks = tracks.filter((t) => Boolean(t?.baseUrl || t?.url));
     if (validTracks.length === 0) return undefined;
 
-    if (activeOption && typeof activeOption === 'object') {
-      const optVssId = String(
-        activeOption.vss_id ?? activeOption.vssId ?? '',
-      ).trim();
-      const optLang = String(
-        activeOption.languageCode ?? activeOption.language_code ?? '',
-      ).trim();
-      const optKind = String(activeOption.kind ?? '').trim();
-
-      const getTrackMeta = (t: YoutubeCaptionTrackMeta) => {
-        let urlVss = '';
-        let urlLang = '';
-        let urlKind = '';
-        try {
-          const parsed = new URL(t.baseUrl ?? '', 'https://www.youtube.com');
-          urlVss =
-            parsed.searchParams.get('vss_id') ??
-            parsed.searchParams.get('vssId') ??
-            '';
-          urlLang = parsed.searchParams.get('lang') ?? '';
-          urlKind = parsed.searchParams.get('kind') ?? '';
-        } catch {
-          // Ignore URL parse error
-        }
-        return {
-          vssId: String(t.vssId ?? t.vss_id ?? urlVss).trim(),
-          lang: String(t.languageCode ?? urlLang).trim(),
-          kind: String(t.kind ?? urlKind).trim(),
-        };
-      };
-
-      if (optVssId) {
-        const byVss = validTracks.find((t) => getTrackMeta(t).vssId === optVssId);
-        if (byVss) return byVss;
+    const getTrackMeta = (t: YoutubeCaptionTrackMeta) => {
+      const rawUrl = t.baseUrl ?? t.url ?? '';
+      let urlVss = '';
+      let urlLang = '';
+      let urlKind = '';
+      try {
+        const parsed = new URL(rawUrl, 'https://www.youtube.com');
+        urlVss =
+          parsed.searchParams.get('vss_id') ??
+          parsed.searchParams.get('vssId') ??
+          '';
+        urlLang = parsed.searchParams.get('lang') ?? '';
+        urlKind = parsed.searchParams.get('kind') ?? '';
+      } catch {
+        // Ignore URL parse error
       }
-      if (optLang) {
-        const byLangAndKind = validTracks.find((t) => {
-          const meta = getTrackMeta(t);
-          return meta.lang === optLang && meta.kind === optKind;
-        });
-        if (byLangAndKind) return byLangAndKind;
-
-        const byLang = validTracks.find((t) => getTrackMeta(t).lang === optLang);
-        if (byLang) return byLang;
-      }
-    }
-
-    return validTracks[0];
-  }
-
-  function tryFallbackPlayerResponseFetch(videoId: string): void {
-    if (fallbackInspectedForVideo === videoId) {
-      return;
-    }
-    type YtPlayerElement = HTMLElement & {
-      getOption?: (moduleName: string, optionName: string) => unknown;
-      getPlayerResponse?: () => {
-        videoDetails?: { videoId?: string };
-        captions?: {
-          playerCaptionsTracklistRenderer?: {
-            captionTracks?: YoutubeCaptionTrackMeta[];
-          };
-        };
+      const vssId = String(t.vssId ?? t.vss_id ?? urlVss).trim();
+      const rawLang = String(t.languageCode ?? urlLang).trim();
+      const normalizedLang = normalizeYoutubeLangTag(rawLang || vssId);
+      const primaryLang = extractPrimaryYoutubeLang(rawLang || vssId);
+      const kind = String(t.kind ?? urlKind).trim().toLowerCase();
+      return {
+        vssId,
+        rawLang,
+        normalizedLang,
+        primaryLang,
+        kind,
+        isAsr: kind === 'asr' || vssId.toLowerCase().startsWith('a.'),
       };
     };
 
-    const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
-    const playerResp =
-      moviePlayer?.getPlayerResponse?.() ??
-      (
-        win as Window & {
-          ytInitialPlayerResponse?: ReturnType<
-            NonNullable<YtPlayerElement['getPlayerResponse']>
-          >;
-        }
-      ).ytInitialPlayerResponse;
+    const matchOption = (
+      opt: YoutubeActiveCaptionOption | null | undefined,
+    ): YoutubeCaptionTrackMeta | undefined => {
+      if (!opt || typeof opt !== 'object') return undefined;
+      const optVssId = String(opt.vss_id ?? opt.vssId ?? '').trim();
+      const optRawLang = String(
+        opt.languageCode ?? opt.language_code ?? '',
+      ).trim();
+      const optNormLang = normalizeYoutubeLangTag(optRawLang || optVssId);
+      const optPrimary = extractPrimaryYoutubeLang(optRawLang || optVssId);
+      const optKind = String(opt.kind ?? '').trim().toLowerCase();
 
-    if (!playerResp) {
-      return;
-    }
-    if (
-      playerResp.videoDetails?.videoId &&
-      playerResp.videoDetails.videoId !== videoId
-    ) {
-      return;
-    }
-
-    fallbackInspectedForVideo = videoId;
-    autoFetchAttemptedForVideo = videoId;
-
-    const tracks =
-      playerResp.captions?.playerCaptionsTracklistRenderer?.captionTracks;
-    if (!Array.isArray(tracks) || tracks.length === 0) return;
-
-    let activeTrackOption: YoutubeActiveCaptionOption | null = null;
-    try {
-      const rawOpt = moviePlayer?.getOption?.('captions', 'track');
-      if (rawOpt && typeof rawOpt === 'object') {
-        activeTrackOption = rawOpt as YoutubeActiveCaptionOption;
+      if (optVssId) {
+        const byVss = validTracks.find(
+          (t) => getTrackMeta(t).vssId === optVssId,
+        );
+        if (byVss) return byVss;
       }
-    } catch {
-      activeTrackOption = null;
+      if (optRawLang || optNormLang) {
+        const byLangAndKind = validTracks.find((t) => {
+          const meta = getTrackMeta(t);
+          return (
+            (meta.rawLang === optRawLang ||
+              (optNormLang && meta.normalizedLang === optNormLang)) &&
+            meta.kind === optKind
+          );
+        });
+        if (byLangAndKind) return byLangAndKind;
+
+        const byLang = validTracks.find((t) => {
+          const meta = getTrackMeta(t);
+          return (
+            meta.rawLang === optRawLang ||
+            (optNormLang && meta.normalizedLang === optNormLang)
+          );
+        });
+        if (byLang) return byLang;
+      }
+      if (optPrimary) {
+        const byPrimary = validTracks.find(
+          (t) => getTrackMeta(t).primaryLang === optPrimary,
+        );
+        if (byPrimary) return byPrimary;
+      }
+      return undefined;
+    };
+
+    const pickBestForLanguage = (
+      targetLang: string,
+    ): YoutubeCaptionTrackMeta | undefined => {
+      const targetNorm = normalizeYoutubeLangTag(targetLang);
+      const targetPrimary = extractPrimaryYoutubeLang(targetLang);
+      if (!targetPrimary) return undefined;
+
+      const exactMatches = targetNorm
+        ? validTracks.filter(
+            (t) => getTrackMeta(t).normalizedLang === targetNorm,
+          )
+        : [];
+      const exactManual = exactMatches.find((t) => !getTrackMeta(t).isAsr);
+      if (exactManual) return exactManual;
+      if (exactMatches.length > 0) return exactMatches[0];
+
+      const primaryMatches = validTracks.filter(
+        (t) => getTrackMeta(t).primaryLang === targetPrimary,
+      );
+      const primaryManual = primaryMatches.find((t) => !getTrackMeta(t).isAsr);
+      if (primaryManual) return primaryManual;
+      if (primaryMatches.length > 0) return primaryMatches[0];
+      return undefined;
+    };
+
+    // 1. Per-video manual choice always wins for the current video
+    if (hasManualOverride) {
+      const manualMatch = matchOption(activeOption);
+      if (manualMatch) return manualMatch;
+    }
+
+    // 2. When video's original spoken language is known (multi-audio / Auto-dubbed / serverDefaultTrack),
+    //    follow the video's original language rather than YouTube's cross-video sticky caption memory.
+    if (originalCtx?.originalPrimaryLang) {
+      const activePrimary = activeOption
+        ? extractPrimaryYoutubeLang(
+            activeOption.languageCode ??
+              activeOption.language_code ??
+              activeOption.vss_id ??
+              activeOption.vssId,
+          )
+        : '';
+      if (activePrimary && activePrimary === originalCtx.originalPrimaryLang) {
+        const sameLangActive = matchOption(activeOption);
+        if (sameLangActive) return sameLangActive;
+      }
+
+      const byOriginalLang = pickBestForLanguage(originalCtx.originalLang);
+      if (byOriginalLang) return byOriginalLang;
+
+      if (
+        originalCtx.defaultCaptionTrackIndex !== null &&
+        originalCtx.defaultCaptionTrackIndex >= 0 &&
+        originalCtx.defaultCaptionTrackIndex < tracks.length
+      ) {
+        const defaultIndexed = tracks[originalCtx.defaultCaptionTrackIndex];
+        if (defaultIndexed && (defaultIndexed.baseUrl || defaultIndexed.url)) {
+          return defaultIndexed;
+        }
+      }
+
+      if (originalCtx.serverDefaultVssId || originalCtx.serverDefaultLang) {
+        const byServerDefault = matchOption({
+          vss_id: originalCtx.serverDefaultVssId || undefined,
+          languageCode: originalCtx.serverDefaultLang || undefined,
+        });
+        if (byServerDefault) return byServerDefault;
+      }
+    }
+
+    // 3. No original-audio metadata available -> respect active player track option if set
+    const activeMatch = matchOption(activeOption);
+    if (activeMatch) return activeMatch;
+
+    // 4. When no active option is set, fall back to serverDefaultTrack caption hint before manual/first track
+    if (originalCtx?.serverDefaultVssId || originalCtx?.serverDefaultLang) {
+      const byServerDefault = matchOption({
+        vss_id: originalCtx.serverDefaultVssId || undefined,
+        languageCode: originalCtx.serverDefaultLang || undefined,
+      });
+      if (byServerDefault) return byServerDefault;
+    }
+
+    // 5. Otherwise prefer creator-uploaded manual caption track over ASR before falling back to first track
+    return validTracks.find((t) => !getTrackMeta(t).isAsr) ?? validTracks[0];
+  }
+
+  function tryFallbackPlayerResponseFetch(
+    videoId: string,
+    opts: {
+      allowRetryNewUrls?: boolean;
+      forceManualSelection?: boolean;
+      onlySignedPot?: boolean;
+    } = {},
+  ): void {
+    const isManualFetch = Boolean(opts.forceManualSelection);
+    const onlySignedPot = Boolean(opts.onlySignedPot) && !isManualFetch;
+    if (
+      !opts.allowRetryNewUrls &&
+      !isManualFetch &&
+      fallbackInspectedForVideo === videoId
+    ) {
+      if (!onlySignedPot || fallbackTriedSignedPotForVideo === videoId) {
+        return;
+      }
+    }
+    if (!isManualFetch && fallbackInFlightForVideo === videoId) {
+      if (opts.allowRetryNewUrls) {
+        scheduleDeferredInitialRetry(videoId, 200, { allowRetryNewUrls: true });
+      } else if (onlySignedPot && fallbackTriedSignedPotForVideo !== videoId) {
+        scheduleDeferredInitialRetry(videoId, 200, { onlySignedPot: true });
+      }
+      return;
+    }
+
+    const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
+    const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
+    const originalCtx = resolveOriginalAudioContext(
+      moviePlayer,
+      playerResp,
+      videoId,
+    );
+
+    const playerRespTracks =
+      playerResp?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [];
+    const mergedTracks = mergePlayerCaptionTracks(
+      playerRespTracks,
+      originalCtx.signedTracks,
+    );
+
+    if (!playerResp && mergedTracks.length === 0) {
+      return;
+    }
+
+    if (!isManualFetch) {
+      fallbackInspectedForVideo = videoId;
+      autoFetchAttemptedForVideo = videoId;
+    }
+
+    if (mergedTracks.length === 0) return;
+
+    const activeTrackOption =
+      (isManualFetch ? manualSelectedCaptionOpt : null) ??
+      getActiveCaptionOptionFromPlayer(moviePlayer);
+    const activeSig = getCaptionOptionSignature(activeTrackOption);
+    if (activeSig && !lastKnownActiveCaptionSig) {
+      lastKnownActiveCaptionSig = activeSig;
     }
 
     const selectedTrack = selectPreferredPlayerCaptionTrack(
-      tracks,
+      mergedTracks,
       activeTrackOption,
+      originalCtx,
+      isManualFetch || manualOverrideForVideo === videoId,
     );
-    if (!selectedTrack?.baseUrl) return;
+    let candidateUrls = buildTrackFetchCandidates(
+      selectedTrack,
+      videoId,
+      null,
+      isManualFetch ? undefined : failedFallbackUrlsForVideo,
+    );
+    if (onlySignedPot) {
+      candidateUrls = candidateUrls.filter((u) => Boolean(extractPotParamsFromUrl(u)));
+    }
+    if (candidateUrls.length === 0) return;
 
-    try {
-      const urlObj = new URL(
-        selectedTrack.baseUrl,
-        win.location?.origin || 'https://www.youtube.com',
+    if (
+      !isManualFetch &&
+      onlySignedPot &&
+      !opts.allowRetryNewUrls &&
+      Date.now() < fallbackCooldownUntil
+    ) {
+      scheduleDeferredInitialRetry(
+        videoId,
+        Math.max(40, fallbackCooldownUntil - Date.now() + 20),
+        { onlySignedPot: true },
       );
-      urlObj.searchParams.set('fmt', 'json3');
-      const targetUrl = urlObj.toString();
-      if (originalFetchRef) {
-        void originalFetchRef(targetUrl, { credentials: 'include' })
-          .then(async (res) => {
-            if (!res || !res.ok) return;
-            const bodyText = await res.text();
-            if (bodyText && bodyText.trim()) {
-              handleCapturedTimedText(targetUrl, bodyText);
-            }
-          })
-          .catch(() => {});
-      } else {
-        void win
-          .fetch(targetUrl, { credentials: 'include' })
-          .catch(() => {});
-      }
-    } catch {
-      // Ignore fallback track fetch error
+      return;
     }
-  }
 
-  function tryFetchInitialCaptionTrackIfMissing(videoId: string): void {
-    if (!subtitlesEnabled || !videoId || autoFetchAttemptedForVideo === videoId) {
-      return;
-    }
-    if (promoteStashedTracksForVideo(videoId)) {
-      return;
-    }
-    const hasCapturedForVideo = Array.from(capturedTracksByUrl.values()).some(
-      (rec) => rec.videoId === videoId && !hasTranslatedTrackParam(rec.trackUrl),
+    const hasSignedPotCandidate = candidateUrls.some((u) =>
+      Boolean(extractPotParamsFromUrl(u)),
     );
-    if (hasCapturedForVideo) return;
+    if (!isManualFetch && hasSignedPotCandidate) {
+      fallbackTriedSignedPotForVideo = videoId;
+    }
 
-    // 1. Prefer reverse-scanning PerformanceResourceTiming for YouTube's signed `pot=` timedtext URL
-    const perfTimedTextUrl =
-      perfFetchFailedForVideo !== videoId
-        ? findRecentPerformanceTimedTextUrl(videoId)
-        : '';
-    if (perfTimedTextUrl && originalFetchRef) {
-      autoFetchAttemptedForVideo = videoId;
-      void originalFetchRef(perfTimedTextUrl, { credentials: 'include' })
-        .then(async (res) => {
-          if (!res || !res.ok) {
-            perfFetchFailedForVideo = videoId;
-            if (autoFetchAttemptedForVideo === videoId) {
-              autoFetchAttemptedForVideo = '';
-              tryFallbackPlayerResponseFetch(videoId);
-            }
-            return;
-          }
-          const bodyText = await res.text();
+    if (isManualFetch) {
+      selectionRevision += 1;
+    }
+    const reqGen = playbackGeneration;
+    const reqSelRev = selectionRevision;
+    const myToken = (fallbackInFlightToken += 1);
+    fallbackInFlightForVideo = videoId;
+    if (!isManualFetch) {
+      fallbackCooldownUntil = Date.now() + FALLBACK_RETRY_COOLDOWN_MS;
+    }
+
+    if (!originalFetchRef) {
+      if (fallbackInFlightToken === myToken) {
+        fallbackInFlightForVideo = '';
+      }
+      void win
+        .fetch(candidateUrls[0], { credentials: 'include' })
+        .catch(() => {});
+      return;
+    }
+
+    void (async () => {
+      let succeeded = false;
+      try {
+        for (const targetUrl of candidateUrls) {
           if (
-            bodyText &&
-            bodyText.trim() &&
-            handleCapturedTimedText(perfTimedTextUrl, bodyText)
+            destroyed ||
+            reqGen !== playbackGeneration ||
+            reqSelRev !== selectionRevision
           ) {
             return;
           }
-          perfFetchFailedForVideo = videoId;
-          if (autoFetchAttemptedForVideo === videoId) {
-            autoFetchAttemptedForVideo = '';
-            tryFallbackPlayerResponseFetch(videoId);
+          if (!isManualFetch && failedFallbackUrlsForVideo.has(targetUrl)) continue;
+          try {
+            const res = await originalFetchRef(targetUrl, {
+              credentials: 'include',
+              redirect: 'error',
+            });
+            if (
+              destroyed ||
+              reqGen !== playbackGeneration ||
+              reqSelRev !== selectionRevision
+            ) {
+              return;
+            }
+            if (!isResponseSafeForVideo(res, videoId)) {
+              if (!isManualFetch) failedFallbackUrlsForVideo.add(targetUrl);
+              continue;
+            }
+            const bodyText = await res.text();
+            if (
+              destroyed ||
+              reqGen !== playbackGeneration ||
+              reqSelRev !== selectionRevision
+            ) {
+              return;
+            }
+            if (
+              bodyText &&
+              bodyText.trim() &&
+              handleCapturedTimedText(targetUrl, bodyText, {
+                fromInternalFallback: true,
+                expectedGeneration: reqGen,
+                expectedSelectionRevision: reqSelRev,
+              })
+            ) {
+              succeeded = true;
+              return;
+            }
+            if (!isManualFetch) failedFallbackUrlsForVideo.add(targetUrl);
+          } catch {
+            if (!isManualFetch && reqGen === playbackGeneration) {
+              failedFallbackUrlsForVideo.add(targetUrl);
+            }
           }
-        })
-        .catch(() => {
-          perfFetchFailedForVideo = videoId;
-          if (autoFetchAttemptedForVideo === videoId) {
-            autoFetchAttemptedForVideo = '';
-            tryFallbackPlayerResponseFetch(videoId);
-          }
-        });
+        }
+      } finally {
+        if (fallbackInFlightToken === myToken && fallbackInFlightForVideo === videoId) {
+          fallbackInFlightForVideo = '';
+        }
+        // On F5 reload, `ytInitialPlayerResponse` (unsigned) often arrives before `movie_player.getAudioTrack()`
+        // hydrates its signed `pot=` URLs. Schedule ONE bounded post-hydration check that ONLY fires if a
+        // brand-new signed `pot=` URL appears later (never re-fetching unsigned or failed URLs).
+        if (
+          !succeeded &&
+          !isManualFetch &&
+          !hasSignedPotCandidate &&
+          !destroyed &&
+          reqGen === playbackGeneration &&
+          currentVideoId === videoId &&
+          !hasCapturedBaseTrackForVideo(videoId) &&
+          fallbackTriedSignedPotForVideo !== videoId &&
+          perfTriedSignedPotForVideo !== videoId &&
+          unsignedHydrationRetryScheduledForVideo !== videoId
+        ) {
+          unsignedHydrationRetryScheduledForVideo = videoId;
+          scheduleDeferredInitialRetry(
+            videoId,
+            Math.max(FALLBACK_RETRY_COOLDOWN_MS + 150, 1400),
+            { onlySignedPot: true },
+          );
+        }
+      }
+    })();
+  }
+
+  function tryFetchInitialCaptionTrackIfMissing(
+    videoId: string,
+    opts: { allowRetryNewUrls?: boolean; onlySignedPot?: boolean } = {},
+  ): void {
+    if (!subtitlesEnabled || !videoId) {
+      return;
+    }
+    promoteStashedTracksForVideo(videoId);
+    if (hasCapturedBaseTrackForVideo(videoId)) return;
+
+    let effectiveOnlySignedPot = Boolean(opts.onlySignedPot);
+    if (!opts.allowRetryNewUrls && autoFetchAttemptedForVideo === videoId) {
+      if (
+        fallbackTriedSignedPotForVideo === videoId ||
+        perfTriedSignedPotForVideo === videoId
+      ) {
+        return;
+      }
+      effectiveOnlySignedPot = true;
+    }
+    if (fallbackInFlightForVideo === videoId) {
+      if (opts.allowRetryNewUrls) {
+        scheduleDeferredInitialRetry(videoId, 200, { allowRetryNewUrls: true });
+      } else if (
+        effectiveOnlySignedPot &&
+        fallbackTriedSignedPotForVideo !== videoId &&
+        perfTriedSignedPotForVideo !== videoId
+      ) {
+        scheduleDeferredInitialRetry(videoId, 200, { onlySignedPot: true });
+      }
+      return;
+    }
+    if (opts.allowRetryNewUrls && Date.now() < fallbackCooldownUntil) {
+      scheduleDeferredInitialRetry(
+        videoId,
+        Math.max(40, fallbackCooldownUntil - Date.now() + 20),
+        { allowRetryNewUrls: true },
+      );
       return;
     }
 
-    // 2. Fallback to playerResponse matching active `moviePlayer.getOption('captions', 'track')`
-    tryFallbackPlayerResponseFetch(videoId);
+    // 1. Prefer reverse-scanning PerformanceResourceTiming for YouTube's signed `pot=` timedtext URL
+    //    (skipping URLs that already failed, while allowing newly appeared `pot=` URLs after CC toggle).
+    const perfTimedTextUrl = findRecentPerformanceTimedTextUrl(videoId);
+    const perfUrlUsable =
+      Boolean(perfTimedTextUrl) &&
+      (!effectiveOnlySignedPot || Boolean(extractPotParamsFromUrl(perfTimedTextUrl)));
+    if (perfUrlUsable && originalFetchRef) {
+      const perfCandidates: string[] = [];
+      const perfBasePrimary = extractPrimaryYoutubeLang(
+        extractBaseLangFromTimedTextUrl(perfTimedTextUrl),
+      );
+      let origLockLang = '';
+      if (manualOverrideForVideo !== videoId && perfBasePrimary) {
+        const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
+        const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
+        const originalCtx = resolveOriginalAudioContext(
+          moviePlayer,
+          playerResp,
+          videoId,
+        );
+        if (
+          originalCtx.originalPrimaryLang &&
+          originalCtx.originalPrimaryLang !== perfBasePrimary
+        ) {
+          const mergedTracks = mergePlayerCaptionTracks(
+            playerResp?.captions?.playerCaptionsTracklistRenderer
+              ?.captionTracks ?? [],
+            originalCtx.signedTracks,
+          );
+          const preferredOrig = selectPreferredPlayerCaptionTrack(
+            mergedTracks,
+            null,
+            originalCtx,
+            false,
+          );
+          const preferredOrigPrimary = extractPrimaryYoutubeLang(
+            preferredOrig?.languageCode ??
+              preferredOrig?.vssId ??
+              extractBaseLangFromTimedTextUrl(
+                preferredOrig?.baseUrl ?? preferredOrig?.url ?? '',
+              ),
+          );
+          if (preferredOrigPrimary === originalCtx.originalPrimaryLang) {
+            for (const origUrl of buildTrackFetchCandidates(
+              preferredOrig,
+              videoId,
+              extractPotParamsFromUrl(perfTimedTextUrl),
+              failedPerfUrlsForVideo,
+            )) {
+              if (!effectiveOnlySignedPot || extractPotParamsFromUrl(origUrl)) {
+                perfCandidates.push(origUrl);
+              }
+            }
+            if (perfCandidates.length > 0) {
+              origLockLang = originalCtx.originalPrimaryLang;
+            }
+          }
+        }
+      }
+      if (
+        !failedPerfUrlsForVideo.has(perfTimedTextUrl) &&
+        !perfCandidates.includes(perfTimedTextUrl) &&
+        (!effectiveOnlySignedPot || Boolean(extractPotParamsFromUrl(perfTimedTextUrl)))
+      ) {
+        perfCandidates.push(perfTimedTextUrl);
+      }
+
+      if (perfCandidates.length > 0) {
+        if (
+          effectiveOnlySignedPot &&
+          !opts.allowRetryNewUrls &&
+          Date.now() < fallbackCooldownUntil
+        ) {
+          scheduleDeferredInitialRetry(
+            videoId,
+            Math.max(40, fallbackCooldownUntil - Date.now() + 20),
+            { onlySignedPot: true },
+          );
+          return;
+        }
+        const reqGen = playbackGeneration;
+        const reqSelRev = selectionRevision;
+        const myToken = (fallbackInFlightToken += 1);
+        autoFetchAttemptedForVideo = videoId;
+        if (perfCandidates.some((u) => Boolean(extractPotParamsFromUrl(u)))) {
+          perfTriedSignedPotForVideo = videoId;
+        }
+        fallbackInFlightForVideo = videoId;
+        fallbackCooldownUntil = Date.now() + FALLBACK_RETRY_COOLDOWN_MS;
+
+        void (async () => {
+          let succeeded = false;
+          try {
+            for (const candidateUrl of perfCandidates) {
+              if (
+                destroyed ||
+                reqGen !== playbackGeneration ||
+                reqSelRev !== selectionRevision ||
+                hasCapturedBaseTrackForVideo(videoId)
+              ) {
+                return;
+              }
+              if (failedPerfUrlsForVideo.has(candidateUrl)) continue;
+              const isOrigCandidate =
+                Boolean(origLockLang) && candidateUrl !== perfTimedTextUrl;
+              try {
+                const res = await originalFetchRef(
+                  candidateUrl,
+                  isOrigCandidate
+                    ? { credentials: 'include', redirect: 'error' }
+                    : { credentials: 'include' },
+                );
+                if (
+                  destroyed ||
+                  reqGen !== playbackGeneration ||
+                  reqSelRev !== selectionRevision ||
+                  hasCapturedBaseTrackForVideo(videoId)
+                ) {
+                  return;
+                }
+                if (!isResponseSafeForVideo(res, videoId)) {
+                  failedPerfUrlsForVideo.add(candidateUrl);
+                  continue;
+                }
+                const bodyText = await res.text();
+                if (
+                  destroyed ||
+                  reqGen !== playbackGeneration ||
+                  reqSelRev !== selectionRevision ||
+                  hasCapturedBaseTrackForVideo(videoId)
+                ) {
+                  return;
+                }
+                if (
+                  bodyText &&
+                  bodyText.trim() &&
+                  handleCapturedTimedText(candidateUrl, bodyText, {
+                    fromInternalFallback: true,
+                    expectedGeneration: reqGen,
+                    expectedSelectionRevision: reqSelRev,
+                    ...(isOrigCandidate ? { lockOriginalPrimary: origLockLang } : {}),
+                  })
+                ) {
+                  succeeded = true;
+                  return;
+                }
+                failedPerfUrlsForVideo.add(candidateUrl);
+              } catch {
+                if (reqGen === playbackGeneration) {
+                  failedPerfUrlsForVideo.add(candidateUrl);
+                }
+              }
+            }
+          } finally {
+            if (
+              fallbackInFlightToken === myToken &&
+              fallbackInFlightForVideo === videoId
+            ) {
+              fallbackInFlightForVideo = '';
+            }
+            if (
+              !succeeded &&
+              !destroyed &&
+              reqGen === playbackGeneration &&
+              reqSelRev === selectionRevision &&
+              autoFetchAttemptedForVideo === videoId &&
+              !hasCapturedBaseTrackForVideo(videoId)
+            ) {
+              autoFetchAttemptedForVideo = '';
+              tryFallbackPlayerResponseFetch(videoId, {
+                ...opts,
+                onlySignedPot: effectiveOnlySignedPot,
+              });
+            }
+          }
+        })();
+        return;
+      }
+    }
+
+    // 2. Fallback to playerResponse + signed `getAudioTrack().captionTracks`
+    tryFallbackPlayerResponseFetch(videoId, {
+      ...opts,
+      onlySignedPot: effectiveOnlySignedPot,
+    });
   }
 
   function emitPlayheadTick(video: HTMLVideoElement, seeked = false): void {
@@ -987,7 +2802,9 @@ export function createYoutubeMainController(
           enabled: subtitlesEnabled,
         });
         if (subtitlesEnabled && currentVideoId) {
-          tryFetchInitialCaptionTrackIfMissing(currentVideoId);
+          tryFetchInitialCaptionTrackIfMissing(currentVideoId, {
+            allowRetryNewUrls: true,
+          });
         }
       });
     }
@@ -1091,6 +2908,41 @@ export function createYoutubeMainController(
     ) {
       return;
     }
+
+    const isActivationEvent =
+      event.type === 'click' ||
+      (event.type === 'keyup' &&
+        ((event as KeyboardEvent).key === 'Enter' ||
+          (event as KeyboardEvent).key === ' '));
+
+    const clickedCaptionMenuItem = Boolean(
+      isActivationEvent &&
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('.ytp-settings-menu .ytp-menuitem, .ytp-panel-menu .ytp-menuitem'),
+    );
+    const clickedCcToggle = Boolean(
+      isActivationEvent &&
+        target &&
+        typeof target.closest === 'function' &&
+        target.closest('.ytp-subtitles-button'),
+    );
+
+    const moviePlayerForCaptionCheck = doc.getElementById(
+      'movie_player',
+    ) as YtPlayerElement | null;
+    const prevCaptionSig = getCaptionOptionSignature(
+      getActiveCaptionOptionFromPlayer(moviePlayerForCaptionCheck),
+    );
+
+    const clickedVideoId = currentVideoId;
+    const clickedGen = playbackGeneration;
+
+    if (clickedCaptionMenuItem) {
+      lastCaptionMenuInteractionAt = Date.now();
+      captionSigBeforeMenuClick = prevCaptionSig;
+    }
+
     const raf =
       win.requestAnimationFrame?.bind(win) ??
       ((cb: FrameRequestCallback) => setTimeout(() => cb(Date.now()), 16));
@@ -1103,7 +2955,62 @@ export function createYoutubeMainController(
     pendingThemeTimer = setTimeout(() => {
       pendingThemeTimer = null;
       syncNativeCaptionStyleFromPlayer(false);
+      if (
+        clickedCaptionMenuItem &&
+        clickedVideoId &&
+        clickedGen === playbackGeneration &&
+        currentVideoId === clickedVideoId
+      ) {
+        const nextMp = doc.getElementById('movie_player') as YtPlayerElement | null;
+        const nextOpt = getActiveCaptionOptionFromPlayer(nextMp);
+        const nextSig = getCaptionOptionSignature(nextOpt);
+        if (nextSig && nextSig !== prevCaptionSig) {
+          manualOverrideForVideo = clickedVideoId;
+          manualSelectedCaptionOpt = nextOpt;
+          lockedOriginalPrimaryLangForVideo = '';
+          selectionRevision += 1;
+          lastKnownActiveCaptionSig = nextSig;
+          // If YouTube served the newly chosen manual track from internal cache without firing a network request,
+          // check shortly after and fetch the user's manually chosen track if `latestSourceTrackUrl` still differs
+          // by full track identity (vssId / lang / kind / name).
+          const scheduledGen = playbackGeneration;
+          const scheduledSelRev = selectionRevision;
+          scheduleTrackedTimeout(() => {
+            if (
+              destroyed ||
+              scheduledGen !== playbackGeneration ||
+              scheduledSelRev !== selectionRevision ||
+              currentVideoId !== clickedVideoId ||
+              !subtitlesEnabled
+            ) {
+              return;
+            }
+            if (!doesTrackUrlMatchCaptionOption(latestSourceTrackUrl, nextOpt)) {
+              tryFallbackPlayerResponseFetch(clickedVideoId, {
+                allowRetryNewUrls: true,
+                forceManualSelection: true,
+              });
+            }
+          }, 260);
+        } else if (nextSig) {
+          lastKnownActiveCaptionSig = nextSig;
+        }
+      }
     }, 65);
+
+    if ((clickedCcToggle || clickedCaptionMenuItem) && subtitlesEnabled && currentVideoId) {
+      const targetVid = currentVideoId;
+      scheduleTrackedTimeout(() => {
+        if (
+          currentVideoId === targetVid &&
+          !hasCapturedBaseTrackForVideo(targetVid)
+        ) {
+          tryFetchInitialCaptionTrackIfMissing(targetVid, {
+            allowRetryNewUrls: true,
+          });
+        }
+      }, 650);
+    }
   }
 
   function handleCaptionStorageEvent(event: StorageEvent): void {
@@ -1329,6 +3236,9 @@ export function createYoutubeMainController(
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    playbackGeneration += 1;
+    selectionRevision += 1;
+    clearDeferredRetryTimer();
     if (pendingThemeTimer !== null) {
       clearTimeout(pendingThemeTimer);
       pendingThemeTimer = null;

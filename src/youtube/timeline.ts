@@ -7,6 +7,8 @@ export const FALLBACK_CUE_DURATION_MS = 3_000;
 export const MIN_CUE_DURATION_MS = 100;
 export const MAX_CUE_DURATION_MS = 30_000;
 export const APPEND_PROXIMITY_FLOOR_MS = 5_000;
+export const MAX_APPEND_WINDOW_SPAN_MS = 15_000;
+export const MAX_APPEND_MERGED_CHARS = 400;
 export const DEFAULT_ALIGNMENT_MAX_DELTA_MS = 1_000;
 export const MIN_ALIGNMENT_MATCH_RATIO = 0.6;
 
@@ -106,16 +108,21 @@ export function normalizeYoutubeEvents(input: YoutubeJson3Input): SubtitleCue[] 
     (left, right) => left.tStartMs - right.tStartMs || left.order - right.order,
   );
 
-  // Step 2: Merge rolling `aAppend === 1` cues into previous cue
+  // Step 2: Merge rolling `aAppend === 1` cues into previous cue (bounded so malformed tracks never collapse whole video)
   const appended: PreparedYoutubeEvent[] = [];
   for (const event of prepared) {
     const previous = appended[appended.length - 1];
+    const withinTimeSpan =
+      previous !== undefined &&
+      event.tStartMs - previous.tStartMs <= MAX_APPEND_WINDOW_SPAN_MS;
     const sameWindow =
       previous !== undefined &&
+      withinTimeSpan &&
       event.wWinId != null &&
       previous.wWinId === event.wWinId;
     const nearPrevious =
       previous !== undefined &&
+      withinTimeSpan &&
       event.tStartMs <=
         previous.tStartMs + Math.max(previous.dDurationMs || 0, APPEND_PROXIMITY_FLOOR_MS);
 
@@ -123,24 +130,28 @@ export function normalizeYoutubeEvents(input: YoutubeJson3Input): SubtitleCue[] 
       const hasSplitTagSeam =
         (/<[a-zA-Z/\d][^<>]*$/.test(previous.text) && /^[^<>]*>/.test(event.text)) ||
         /<(?:ruby|r[tp])\b[^<>]*>(?![\s\S]*?<\/\s*(?:ruby|r[tp])\s*>)/i.test(previous.text);
+      let nextText = previous.text;
       if (hasSplitTagSeam) {
-        previous.text += event.text;
+        nextText = previous.text + event.text;
       } else {
         const previousClean = cleanCueLineText(previous.text);
         const currentClean = cleanCueLineText(event.text);
 
         if (currentClean && currentClean.startsWith(previousClean)) {
-          previous.text = event.text;
+          nextText = event.text;
         } else if (!currentClean || !previousClean.endsWith(currentClean)) {
-          previous.text += event.text;
+          nextText = previous.text + event.text;
         }
       }
 
-      const appendEnd = event.tStartMs + event.dDurationMs - previous.tStartMs;
-      if (appendEnd > previous.dDurationMs) {
-        previous.dDurationMs = appendEnd;
+      if (nextText.length <= MAX_APPEND_MERGED_CHARS) {
+        previous.text = nextText;
+        const appendEnd = event.tStartMs + event.dDurationMs - previous.tStartMs;
+        if (appendEnd > previous.dDurationMs) {
+          previous.dDurationMs = appendEnd;
+        }
+        continue;
       }
-      continue;
     }
 
     appended.push({ ...event });
