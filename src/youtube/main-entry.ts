@@ -1,6 +1,7 @@
 import { BRAND } from '@shared/brand';
 import type {
   SubtitleSettings,
+  YoutubeCaptionTrackRecord,
   YoutubeMainBridgeMessage,
   YoutubeNativeCaptionTheme,
   YoutubeRawJson3Event,
@@ -8,8 +9,11 @@ import type {
 import { YoutubePipPlayer, type PipCapableVideoElement } from './pip-player';
 import {
   areYoutubeNativeThemesEqual,
+  extractPrimaryYoutubeLang,
+  normalizeYoutubeLangTag,
   extractYoutubeVideoId,
   isTimedTextUrl,
+  isProvisionalYoutubeTrack,
   PIP_BUTTON_ID,
   readLocalYoutubeCaptionTheme,
   SUBTITLE_TOGGLE_BUTTON_ID,
@@ -19,8 +23,19 @@ import {
   type YoutubeIsolatedToMainMessage,
 } from './shared';
 import { normalizeYoutubeEvents, parseYoutubeTimedTextPayload } from './timeline';
+import {
+  extractVerifiedModernTranscriptParams,
+  MODERN_TRANSCRIPT_PANEL,
+  parseLegacyTranscriptPayload,
+  parseModernTranscriptPayload,
+  readHydratedTranscriptFromDom,
+  transcriptParamsMatchVideo,
+  type ParsedYoutubeTranscript,
+} from './transcript';
 
 export {
+  extractPrimaryYoutubeLang,
+  normalizeYoutubeLangTag,
   extractYoutubeVideoId,
   isTimedTextUrl,
   SUBTITLE_TOGGLE_BUTTON_ID,
@@ -34,29 +49,45 @@ const MAX_STASHED_VIDEOS = 6;
 const MAX_STASHED_TRACKS_PER_VIDEO = 8;
 const MANUAL_CAPTION_INTERACTION_WINDOW_MS = 4_000;
 const FALLBACK_RETRY_COOLDOWN_MS = 1_200;
+const TIMEDTEXT_TIMEOUT_MS = 5_000;
+const MAX_SIGNED_ATTEMPTS_PER_VIDEO = 3;
 
-export interface CapturedTrackRecord {
-  videoId: string;
-  langCode: string;
-  trackUrl: string;
+export type CapturedTrackRecord = YoutubeCaptionTrackRecord;
+type CaptureResult = 'committed' | 'ignored-selection' | 'stashed' | 'pending' | 'invalid';
+type AcquisitionStatus = 'idle' | 'loading' | 'timedtext' | 'transcript-fallback' | 'unavailable';
+const PANEL_PATH = '/youtubei/v1/get_panel';
+const LEGACY_PATH = '/youtubei/v1/get_transcript';
+
+// Comparison only. Never put this serialized key on the wire.
+export function buildCanonicalTimedTextKey(raw: string, origin = 'https://www.youtube.com'): string {
+  try {
+    const url = new URL(raw, origin);
+    url.hash = '';
+    url.searchParams.sort();
+    return url.href;
+  } catch { return ''; }
+}
+
+interface TimedTextResult {
+  status: number;
   events: YoutubeRawJson3Event[];
+  retryAfter?: string | null;
 }
 
-export function normalizeYoutubeLangTag(raw?: string | null): string {
-  let value = String(raw ?? '').trim();
-  if (!value) return '';
-  // Strip YouTube vssId prefix (`a.ja`, `t.en`, `.en-US`) and numeric/track suffixes (`ja.4`, `en-US.10`, `.en.CC1`)
-  value = value.replace(/^(?:a\.|t\.|\.)/i, '').split('.')[0] ?? '';
-  value = value.replace(/_/g, '-').trim().toLowerCase();
-  if (!value || value === 'auto' || value === 'und') return '';
-  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(value)) return '';
-  return value;
+interface TimedTextLedger {
+  attempted: Map<string, 'failed' | 'empty-signed' | 'usable' | '429' | 'timed-out'>;
+  signedAttempts: Set<string>;
+  reusableBase: Map<string, YoutubeRawJson3Event[]>;
+  flights: Map<string, Promise<YoutubeRawJson3Event[]>>;
+  cooldownUntil: number;
+  needsTranscript: boolean;
 }
 
-export function extractPrimaryYoutubeLang(raw?: string | null): string {
-  const normalized = normalizeYoutubeLangTag(raw);
-  if (!normalized) return '';
-  return normalized.split('-')[0] ?? '';
+function timedTextRetryDelay(header: string | null | undefined, now: number): number {
+  const raw = header?.trim() ?? '';
+  const delay = /^\d+$/.test(raw) ? Number(raw) * 1000 : Date.parse(raw) - now;
+  if (!Number.isFinite(delay) || delay <= 0) return 20_000;
+  return Math.min(300_000, Math.max(15_000, delay));
 }
 
 const MAX_CANDIDATE_URLS_PER_TRACK = 4;
@@ -129,6 +160,7 @@ function parseUsableYoutubeTimedTextEvents(
 interface YoutubePotParams {
   pot: string;
   potc?: string;
+  hasFormat: boolean;
 }
 
 function extractPotParamsFromUrl(urlLike: string): YoutubePotParams | null {
@@ -137,7 +169,7 @@ function extractPotParamsFromUrl(urlLike: string): YoutubePotParams | null {
     const pot = (parsed.searchParams.get('pot') ?? '').trim();
     if (!pot) return null;
     const potc = (parsed.searchParams.get('potc') ?? '').trim() || undefined;
-    return { pot, ...(potc ? { potc } : {}) };
+    return { pot, hasFormat: parsed.searchParams.has('fmt'), ...(potc ? { potc } : {}) };
   } catch {
     return null;
   }
@@ -149,6 +181,7 @@ function extractLangFromTimedTextUrl(trackUrl: string): string {
     return (
       parsed.searchParams.get('tlang') ||
       parsed.searchParams.get('lang') ||
+      normalizeYoutubeLangTag(parsed.searchParams.get('vss_id') || parsed.searchParams.get('vssId')) ||
       'auto'
     );
   } catch {
@@ -211,6 +244,7 @@ interface YoutubeStreamingAdaptiveFormatMeta {
 }
 
 interface YoutubeActiveCaptionOption {
+  is_servable?: boolean;
   vss_id?: string;
   vssId?: string;
   languageCode?: string;
@@ -583,9 +617,6 @@ export function createYoutubeMainController(
   let scanPending = false;
   let destroyed = false;
   let autoFetchAttemptedForVideo = '';
-  let fallbackInspectedForVideo = '';
-  let fallbackTriedSignedPotForVideo = '';
-  let perfTriedSignedPotForVideo = '';
   let unsignedHydrationRetryScheduledForVideo = '';
   let fallbackInFlightForVideo = '';
   let fallbackInFlightToken = 0;
@@ -604,9 +635,13 @@ export function createYoutubeMainController(
   let lastKnownActiveCaptionSig = '';
   let originalTrackCorrectionTriedForVideo = '';
 
-  const failedPerfUrlsForVideo = new Set<string>();
-  const failedFallbackUrlsForVideo = new Set<string>();
-  const failedDerivedBaseUrlsForVideo = new Set<string>();
+  let acquisitionStatus: AcquisitionStatus = 'idle';
+  let transcriptAttemptedForVideo = '';
+  let transcriptRecheckScheduled = false;
+  let transcriptRecheck: ReturnType<typeof setTimeout> | null = null;
+  let transcriptController: AbortController | null = null;
+  const ledgers = new Map<string, TimedTextLedger>();
+  const canonicalKey = (url: string) => buildCanonicalTimedTextKey(url, win.location.origin);
   const latestPotByVideoId = new Map<string, YoutubePotParams>();
   const capturedTracksByUrl = new Map<string, CapturedTrackRecord>();
   const stashedTracksByVideoId = new Map<
@@ -732,14 +767,7 @@ export function createYoutubeMainController(
       ...translatedRecords,
     ];
     for (const record of matchingRecords) {
-      postBridgeMessage({
-        source: BRAND.ytBridgeSourceMain,
-        type: 'caption-track-captured',
-        videoId: record.videoId,
-        langCode: record.langCode,
-        trackUrl: record.trackUrl,
-        events: record.events,
-      });
+      postBridgeMessage({ ...record, source: BRAND.ytBridgeSourceMain, type: 'caption-track-captured' });
     }
   }
 
@@ -807,9 +835,16 @@ export function createYoutubeMainController(
     // Always route promoted SPA captures through selection & `tlang` base recovery once this playback
     // generation is active; `broadcast` controls only direct bridge message delivery.
     const promotedRecords = Array.from(stashed.values());
-    const basePromoted = promotedRecords.filter(
-      (record) => !hasTranslatedTrackParam(record.trackUrl),
+    const realBase = promotedRecords.filter(
+      (record) => !isProvisionalYoutubeTrack(record) && !hasTranslatedTrackParam(record.trackUrl),
     );
+    const transcripts = promotedRecords.filter(isProvisionalYoutubeTrack).map(resolveTranscriptRecord);
+    const original = transcripts.find((r) => r.originalPrimaryLang &&
+      r.originalPrimaryLang === extractPrimaryYoutubeLang(r.langCode));
+    const hasOriginalReal = original && realBase.some((r) => r.manualSelection ||
+      extractPrimaryYoutubeLang(r.langCode) === original.originalPrimaryLang);
+    const basePromoted = original && !hasOriginalReal ? [original, ...realBase]
+      : realBase.length ? realBase : transcripts;
     const tlangPromoted = promotedRecords.filter((record) =>
       hasTranslatedTrackParam(record.trackUrl),
     );
@@ -829,12 +864,13 @@ export function createYoutubeMainController(
         continue;
       }
       const cloned: CapturedTrackRecord = {
-        videoId: rec.videoId,
+        ...rec,
         langCode: rec.langCode || extractLangFromTimedTextUrl(rec.trackUrl),
         trackUrl: rec.trackUrl,
         events: rec.events.map((ev: YoutubeRawJson3Event) => ({ ...ev })),
       };
       if (!initialActiveVid || cloned.videoId === initialActiveVid) {
+        if (isProvisionalYoutubeTrack(cloned) && hasCapturedBaseTrackForVideo(cloned.videoId)) continue;
         capturedTracksByUrl.delete(cloned.trackUrl);
         capturedTracksByUrl.set(cloned.trackUrl, cloned);
         if (!hasTranslatedTrackParam(cloned.trackUrl)) {
@@ -850,16 +886,16 @@ export function createYoutubeMainController(
     nextVideoId: string,
     syncOptions: { broadcastPromoted?: boolean } = {},
   ): void {
-    if (!nextVideoId) return;
     if (nextVideoId !== currentVideoId) {
       playbackGeneration += 1;
       selectionRevision += 1;
       clearDeferredRetryTimer();
+      cancelTranscriptRecovery();
+      ledgers.delete(currentVideoId);
+      transcriptAttemptedForVideo = '';
+      transcriptRecheckScheduled = false;
       currentVideoId = nextVideoId;
       autoFetchAttemptedForVideo = '';
-      fallbackInspectedForVideo = '';
-      fallbackTriedSignedPotForVideo = '';
-      perfTriedSignedPotForVideo = '';
       unsignedHydrationRetryScheduledForVideo = '';
       fallbackInFlightForVideo = '';
       fallbackCooldownUntil = 0;
@@ -871,9 +907,7 @@ export function createYoutubeMainController(
       captionSigBeforeMenuClick = '';
       lastKnownActiveCaptionSig = '';
       originalTrackCorrectionTriedForVideo = '';
-      failedPerfUrlsForVideo.clear();
-      failedFallbackUrlsForVideo.clear();
-      failedDerivedBaseUrlsForVideo.clear();
+      acquisitionStatus = 'idle';
       for (const [key, existing] of capturedTracksByUrl.entries()) {
         if (existing.videoId !== nextVideoId) {
           capturedTracksByUrl.delete(key);
@@ -885,8 +919,13 @@ export function createYoutubeMainController(
           !hasTranslatedTrackParam(existing.trackUrl)
         ) {
           latestSourceTrackUrl = existing.trackUrl;
+          acquisitionStatus = isProvisionalYoutubeTrack(existing) ? 'transcript-fallback' : 'timedtext';
+          if (existing.originalPrimaryLang === extractPrimaryYoutubeLang(existing.langCode)) {
+            lockedOriginalPrimaryLangForVideo = existing.originalPrimaryLang;
+          }
         }
       }
+      syncPlayerButtons();
       pipPlayer.clearCueImmediately();
     }
     promoteStashedTracksForVideo(
@@ -922,16 +961,16 @@ export function createYoutubeMainController(
       return '';
     }
     const urlObj = new URL(rawTrackUrl, pageOrigin);
-    if (!urlObj.searchParams.get('fmt')) {
+    if (urlObj.searchParams.get('pot')) return rawTrackUrl;
+    const potParams = overridePot ?? latestPotByVideoId.get(videoId);
+    // Do not manufacture a second fmt=json3 variant of a format-less live URL.
+    if ((!potParams || potParams.hasFormat) && !urlObj.searchParams.get('fmt')) {
       urlObj.searchParams.set('fmt', 'json3');
     }
-    if (!urlObj.searchParams.get('pot')) {
-      const potParams = overridePot ?? latestPotByVideoId.get(videoId);
-      if (potParams?.pot) {
-        urlObj.searchParams.set('pot', potParams.pot);
-        if (potParams.potc && !urlObj.searchParams.get('potc')) {
-          urlObj.searchParams.set('potc', potParams.potc);
-        }
+    if (potParams?.pot) {
+      urlObj.searchParams.set('pot', potParams.pot);
+      if (potParams.potc && !urlObj.searchParams.get('potc')) {
+        urlObj.searchParams.set('potc', potParams.potc);
       }
     }
     const finalUrl = urlObj.toString();
@@ -954,7 +993,7 @@ export function createYoutubeMainController(
   function hasCapturedBaseTrackForVideo(videoId: string): boolean {
     if (!videoId) return false;
     for (const rec of capturedTracksByUrl.values()) {
-      if (rec.videoId === videoId && !hasTranslatedTrackParam(rec.trackUrl)) {
+      if (rec.videoId === videoId && !isProvisionalYoutubeTrack(rec) && !hasTranslatedTrackParam(rec.trackUrl)) {
         return true;
       }
     }
@@ -1252,13 +1291,261 @@ export function createYoutubeMainController(
     };
   }
 
+  function ledgerFor(videoId: string): TimedTextLedger {
+    let ledger = ledgers.get(videoId);
+    if (!ledger) {
+      if (ledgers.size >= MAX_STASHED_VIDEOS) {
+        for (const id of ledgers.keys()) {
+          if (id !== currentVideoId) { ledgers.delete(id); break; }
+        }
+      }
+      ledger = {
+        attempted: new Map(), signedAttempts: new Set(), reusableBase: new Map(), flights: new Map(),
+        cooldownUntil: 0, needsTranscript: false,
+      };
+      ledgers.set(videoId, ledger);
+    }
+    return ledger;
+  }
+
+  function setAcquisitionStatus(status: AcquisitionStatus): void {
+    if (status === acquisitionStatus) return;
+    acquisitionStatus = status;
+    syncPlayerButtons();
+  }
+
+  function cancelTranscriptRecovery(): void {
+    if (transcriptRecheck !== null) clearTimeout(transcriptRecheck);
+    transcriptRecheck = null;
+    if (transcriptController) {
+      // A user cancellation is not an endpoint failure. Never refund a timeout
+      // or a completed request, even if its late promise ignores abort().
+      if (!subtitlesEnabled && !destroyed && !transcriptController.signal.aborted) {
+        transcriptAttemptedForVideo = '';
+        setAcquisitionStatus('idle');
+      }
+      transcriptController.abort();
+      transcriptController = null;
+    }
+  }
+
+  function videoDurationMs(): number | undefined {
+    const duration = doc.querySelector<HTMLVideoElement>('video.html5-main-video, #movie_player video')?.duration;
+    return duration && Number.isFinite(duration) ? Math.round(duration * 1000) : undefined;
+  }
+
+  function resolveTranscriptRecord(record: CapturedTrackRecord): CapturedTrackRecord {
+    const { videoId, langCode } = record;
+    const player = doc.getElementById('movie_player') as YtPlayerElement | null;
+    const response = getPlayerResponseForVideo(player, videoId);
+    const ctx = resolveOriginalAudioContext(player, response, videoId);
+    const tracks = mergePlayerCaptionTracks(
+      response?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [], ctx.signedTracks,
+    );
+    const language = langCode !== 'auto' ? langCode : ctx.originalLang || ctx.serverDefaultLang ||
+      (tracks.length === 1 && tracks[0].languageCode) || 'auto';
+    const identity = new URL(record.trackUrl, win.location.origin);
+    identity.searchParams.set('lang', language);
+    return { ...record, langCode: language, trackUrl: identity.href, originalPrimaryLang: ctx.originalPrimaryLang };
+  }
+
+  function acceptTranscript(parsed: ParsedYoutubeTranscript): void {
+    const { videoId } = parsed;
+    if (destroyed || !videoId || hasCapturedBaseTrackForVideo(videoId)) return;
+    const active = resolveActiveYoutubeVideoId();
+    // Synthetic identity for SPA replay; never expose opaque params on the bridge.
+    const path = parsed.sourceKind === 'modern-transcript' ? PANEL_PATH : LEGACY_PATH;
+    const trackUrl = `${win.location.origin}${path}?v=${encodeURIComponent(videoId)}`;
+    const record = { ...parsed, trackUrl };
+    if (active !== videoId) stashCapturedTrack(record);
+    else {
+      syncActiveVideoId(videoId);
+      ingestActiveVideoRecord(record);
+    }
+  }
+
+  function tryRecoverTranscriptFallback(videoId: string): void {
+    if (destroyed || !videoId || videoId !== currentVideoId ||
+      videoId !== resolveActiveYoutubeVideoId() || !isPlaybackPage() || latestSourceTrackUrl ||
+      transcriptAttemptedForVideo === videoId || transcriptRecheck !== null) return;
+    ledgerFor(videoId).needsTranscript = true;
+    if (!subtitlesEnabled) return;
+    const generation = playbackGeneration;
+    const stillCurrent = () => !destroyed && subtitlesEnabled && generation === playbackGeneration &&
+      videoId === resolveActiveYoutubeVideoId() && isPlaybackPage() && !latestSourceTrackUrl;
+    const hydrated = readHydratedTranscriptFromDom(doc, videoId, videoDurationMs());
+    if (hydrated) {
+      acceptTranscript(hydrated);
+      return;
+    }
+    const params = extractVerifiedModernTranscriptParams(win, doc, videoId);
+    if (!params && !transcriptRecheckScheduled) {
+      setAcquisitionStatus('loading');
+      transcriptRecheckScheduled = true;
+      transcriptRecheck = setTimeout(() => {
+        transcriptRecheck = null;
+        if (stillCurrent()) tryRecoverTranscriptFallback(videoId);
+      }, 700);
+      return;
+    }
+    if (!params || !originalFetchRef) {
+      // Only the timer is exhausted. Later page-data/CC events can still supply params.
+      setAcquisitionStatus('unavailable');
+      return;
+    }
+    setAcquisitionStatus('loading');
+    const controller = new AbortController();
+    transcriptController = controller;
+    const timeout = setTimeout(() => {
+      if (stillCurrent()) setAcquisitionStatus('unavailable');
+      if (transcriptController === controller) transcriptController = null;
+      controller.abort();
+    }, 6000);
+    controller.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
+    void (async () => {
+      try {
+        const cfg = (win as Window & { ytcfg?: {
+          get?: (key: string) => unknown; data_?: { INNERTUBE_CLIENT_VERSION?: string };
+        } }).ytcfg;
+        const version = cfg?.get?.('INNERTUBE_CLIENT_VERSION') || cfg?.data_?.INNERTUBE_CLIENT_VERSION;
+        const clientVersion = typeof version === 'string' && version ? version : '2.20261222.00.00';
+        transcriptAttemptedForVideo = videoId;
+        const response = await originalFetchRef(`${win.location.origin}${PANEL_PATH}?prettyPrint=false`, {
+          method: 'POST', credentials: 'omit', redirect: 'error', signal: controller.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            context: { client: { clientName: 'WEB', clientVersion, hl: 'en', gl: 'US' } },
+            panelId: MODERN_TRANSCRIPT_PANEL, params,
+          }),
+        });
+        if (response.status !== 200 || controller.signal.aborted || !stillCurrent()) return;
+        const payload: unknown = await response.json();
+        if (!stillCurrent() || controller.signal.aborted) return;
+        const parsed = parseModernTranscriptPayload(payload, { expectedVideoId: videoId, videoDurationMs: videoDurationMs() });
+        if (parsed) {
+          transcriptController = null;
+          acceptTranscript(parsed);
+        }
+      } catch { /* Optional, anonymous recovery. Never retry a failed POST. */ }
+      finally {
+        clearTimeout(timeout);
+        if (transcriptController === controller) {
+          transcriptController = null;
+          if (stillCurrent()) setAcquisitionStatus('unavailable');
+        }
+      }
+    })();
+  }
+
+  function noteTimedTextResult(videoId: string, url: string, ledger: TimedTextLedger,
+    status: number, events: YoutubeRawJson3Event[], retryAfter?: string | null): void {
+    if (destroyed || ledgers.get(videoId) !== ledger) return;
+    const signedEmpty = status === 200 && !events.length && Boolean(extractPotParamsFromUrl(url));
+    if (status === 429) {
+      const now = Date.now();
+      ledger.cooldownUntil = Math.max(ledger.cooldownUntil, now + timedTextRetryDelay(retryAfter, now));
+    }
+    ledger.attempted.set(canonicalKey(url), status === 429 ? '429' : signedEmpty ? 'empty-signed' : events.length ? 'usable' : 'failed');
+    if (signedEmpty || status === 429) {
+      ledger.needsTranscript = true;
+      if (resolveActiveYoutubeVideoId() === videoId) {
+        syncActiveVideoId(videoId);
+        tryRecoverTranscriptFallback(videoId);
+      }
+    }
+  }
+
+  // The deadline belongs to the flight, not to each waiter. Native traffic and
+  // performance replays keep their fetch signature; only our own derived requests
+  // can be aborted. Late active results never write to the ledger after timeout.
+  function registerTimedTextFlight(
+    videoId: string, url: string, ledger: TimedTextLedger,
+    work: Promise<TimedTextResult | null>, controller?: AbortController,
+  ): Promise<YoutubeRawJson3Event[]> {
+    const key = canonicalKey(url);
+    let timer: ReturnType<typeof setTimeout>;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), TIMEDTEXT_TIMEOUT_MS);
+      pendingTimers.add(timer);
+    });
+    const flight = Promise.race([work, deadline]).then((result) => {
+      if (result === undefined) controller?.abort();
+      if (destroyed || ledgers.get(videoId) !== ledger) return [];
+      if (result === undefined) {
+        ledger.attempted.set(key, 'timed-out');
+        ledger.needsTranscript = true;
+        tryRecoverTranscriptFallback(videoId);
+      } else if (result) {
+        noteTimedTextResult(videoId, url, ledger, result.status, result.events, result.retryAfter);
+        return result.events;
+      }
+      // A native request applies its own selection rules in observeRequest.
+      return [];
+    }).finally(() => {
+      clearTimeout(timer);
+      pendingTimers.delete(timer);
+      ledger.flights.delete(key);
+    });
+    ledger.flights.set(key, flight);
+    return flight;
+  }
+
+  // One wire request per canonical key. Joiners independently re-check their own
+  // generation and selection revision before ingesting the shared parsed events.
+  async function tryTimedTextCandidate(videoId: string, url: string, generation: number, revision: number,
+    options: { performance?: boolean; lockOriginalPrimary?: string; manual?: boolean } = {}): Promise<boolean> {
+    if (!originalFetchRef || !subtitlesEnabled || destroyed || generation !== playbackGeneration ||
+      revision !== selectionRevision || videoId !== resolveActiveYoutubeVideoId() ||
+      !isAllowedYoutubeTimedTextUrl(url, videoId, win.location.origin)) return false;
+    const ledger = ledgerFor(videoId);
+    const key = canonicalKey(url);
+    let flight = ledger.flights.get(key);
+    if (!flight && options.manual && ledger.reusableBase.has(key)) {
+      flight = Promise.resolve(ledger.reusableBase.get(key)!);
+    }
+    if (!flight) {
+      if (Date.now() < ledger.cooldownUntil || ledger.attempted.has(key)) return false;
+      if (extractPotParamsFromUrl(url)) {
+        // Reserve before dispatch so racing performance / correction / tlang
+        // branches share the same strict budget. Native requests do not spend it.
+        if (ledger.signedAttempts.size >= MAX_SIGNED_ATTEMPTS_PER_VIDEO || ledger.signedAttempts.has(key)) return false;
+        ledger.signedAttempts.add(key);
+      }
+      const controller = options.performance ? undefined : new AbortController();
+      const work = (async (): Promise<TimedTextResult> => {
+        try {
+          const response = await originalFetchRef(url, controller
+            ? { credentials: 'include', redirect: 'error', signal: controller.signal }
+            : { credentials: 'include' });
+          const status = response.status;
+          if (status === 429) return { status, events: [], retryAfter: response.headers?.get('Retry-After') };
+          const events = isResponseSafeForVideo(response, videoId)
+            ? parseUsableYoutubeTimedTextEvents(await response.text()) : [];
+          return { status, events };
+        } catch { return { status: 0, events: [] }; }
+      })();
+      flight = registerTimedTextFlight(videoId, url, ledger, work, controller);
+    }
+    const events = await flight;
+    // A real response can be retained during disable, just like a native capture.
+    // The isolated dispatch gate remains closed until the user re-enables subtitles.
+    if (videoId !== resolveActiveYoutubeVideoId()) return false;
+    return handleCapturedTimedText(url, events, {
+      fromInternalFallback: true, expectedGeneration: generation, expectedSelectionRevision: revision,
+      lockOriginalPrimary: options.lockOriginalPrimary,
+    }) === 'committed';
+  }
+
   function commitCapturedRecord(
     record: CapturedTrackRecord,
     commitOptions: { suppressDirectBroadcast?: boolean } = {},
   ): void {
+    if (manualOverrideForVideo === record.videoId && !isProvisionalYoutubeTrack(record)) {
+      record = { ...record, manualSelection: true };
+    }
     // Prune tracks from older videos and refresh LRU/selection order
     for (const [key, existing] of capturedTracksByUrl.entries()) {
-      if (existing.videoId !== record.videoId) {
+      if (existing.videoId !== record.videoId || (isProvisionalYoutubeTrack(existing) && !hasTranslatedTrackParam(record.trackUrl))) {
         capturedTracksByUrl.delete(key);
       }
     }
@@ -1266,19 +1553,17 @@ export function createYoutubeMainController(
     capturedTracksByUrl.set(record.trackUrl, record);
     if (!hasTranslatedTrackParam(record.trackUrl)) {
       latestSourceTrackUrl = record.trackUrl;
-      // Invalidate any older in-flight automatic fallback/recovery work once a base source commits
-      selectionRevision += 1;
+      cancelTranscriptRecovery();
+      if (isProvisionalYoutubeTrack(record)) {
+        setAcquisitionStatus('transcript-fallback');
+      } else {
+        selectionRevision += 1;
+        setAcquisitionStatus('timedtext');
+      }
     }
 
     if (!commitOptions.suppressDirectBroadcast) {
-      postBridgeMessage({
-        source: BRAND.ytBridgeSourceMain,
-        type: 'caption-track-captured',
-        videoId: record.videoId,
-        langCode: record.langCode,
-        trackUrl: record.trackUrl,
-        events: record.events,
-      });
+      postBridgeMessage({ ...record, source: BRAND.ytBridgeSourceMain, type: 'caption-track-captured' });
     }
   }
 
@@ -1286,7 +1571,7 @@ export function createYoutubeMainController(
     track: YoutubeCaptionTrackMeta | undefined,
     videoId: string,
     overridePot?: YoutubePotParams | null,
-    failedSet?: ReadonlySet<string>,
+    manual = false,
   ): string[] {
     if (!track) return [];
     const rawList = collectDistinctTrackUrls([
@@ -1298,8 +1583,10 @@ export function createYoutubeMainController(
     for (const rawUrl of rawList) {
       const safeUrl = attachPotToTrackUrl(rawUrl, videoId, overridePot);
       if (!safeUrl) continue;
-      if (failedSet?.has(safeUrl)) continue;
-      if (!candidates.includes(safeUrl)) {
+      const key = canonicalKey(safeUrl);
+      const ledger = ledgerFor(videoId);
+      if (ledger.attempted.has(key) && !(manual && ledger.reusableBase.has(key))) continue;
+      if (!candidates.some((candidate) => canonicalKey(candidate) === key)) {
         candidates.push(safeUrl);
       }
     }
@@ -1349,7 +1636,6 @@ export function createYoutubeMainController(
         preferredOrig,
         videoId,
         tlangPot,
-        failedDerivedBaseUrlsForVideo,
       )) {
         candidates.push(c);
       }
@@ -1362,7 +1648,7 @@ export function createYoutubeMainController(
     );
     if (
       strippedUrl &&
-      !failedDerivedBaseUrlsForVideo.has(strippedUrl) &&
+      !ledgerFor(videoId).attempted.has(canonicalKey(strippedUrl)) &&
       !candidates.includes(strippedUrl)
     ) {
       candidates.push(strippedUrl);
@@ -1383,50 +1669,9 @@ export function createYoutubeMainController(
         ) {
           return;
         }
-        if (failedDerivedBaseUrlsForVideo.has(candidateUrl)) continue;
-        failedDerivedBaseUrlsForVideo.add(candidateUrl);
-
-        try {
-          const res = await originalFetchRef(candidateUrl, {
-            credentials: 'include',
-            redirect: 'error',
-          });
-          if (
-            destroyed ||
-            reqGen !== playbackGeneration ||
-            reqSelRev !== selectionRevision ||
-            hasCapturedBaseTrackForVideo(videoId)
-          ) {
-            return;
-          }
-          if (!isResponseSafeForVideo(res, videoId)) {
-            continue;
-          }
-          const bodyText = await res.text();
-          if (
-            destroyed ||
-            reqGen !== playbackGeneration ||
-            reqSelRev !== selectionRevision ||
-            hasCapturedBaseTrackForVideo(videoId)
-          ) {
-            return;
-          }
-          if (
-            bodyText &&
-            bodyText.trim() &&
-            handleCapturedTimedText(candidateUrl, bodyText, {
-              fromInternalFallback: true,
-              expectedGeneration: reqGen,
-              expectedSelectionRevision: reqSelRev,
-            })
-          ) {
-            return;
-          }
-        } catch {
-          // Advance to next candidate URL (e.g. stripped base URL) on network/body error
-          continue;
-        }
+        if (await tryTimedTextCandidate(videoId, candidateUrl, reqGen, reqSelRev)) return;
       }
+      if (reqGen === playbackGeneration && reqSelRev === selectionRevision) tryRecoverTranscriptFallback(videoId);
     })();
   }
 
@@ -1437,8 +1682,20 @@ export function createYoutubeMainController(
       lockOriginalPrimary?: string;
       suppressDirectBroadcast?: boolean;
     } = {},
-  ): boolean {
+  ): CaptureResult {
     const { videoId, langCode, trackUrl } = record;
+    if (isProvisionalYoutubeTrack(record)) {
+      if (latestSourceTrackUrl || hasCapturedBaseTrackForVideo(videoId)) return 'ignored-selection';
+      // Resolve metadata only on promotion; an early SPA panel belongs to the
+      // next video, while movie_player may still describe the previous one.
+      const transcript = record.originalPrimaryLang === undefined ? resolveTranscriptRecord(record) : record;
+      if (manualOverrideForVideo !== videoId && transcript.originalPrimaryLang &&
+        transcript.originalPrimaryLang === extractPrimaryYoutubeLang(transcript.langCode)) {
+        lockedOriginalPrimaryLangForVideo = transcript.originalPrimaryLang;
+      }
+      commitCapturedRecord(transcript, captureOptions);
+      return 'committed';
+    }
     const isTlang = hasTranslatedTrackParam(trackUrl);
     if (isTlang) {
       commitCapturedRecord(record, {
@@ -1447,7 +1704,7 @@ export function createYoutubeMainController(
       if (!captureOptions.fromInternalFallback) {
         tryRecoverBaseTrackFromTlang(videoId, trackUrl);
       }
-      return true;
+      return 'committed';
     }
 
     // If user recently changed the subtitle track in YouTube's settings menu (verified by active caption option change
@@ -1492,11 +1749,25 @@ export function createYoutubeMainController(
         manualSelectedCaptionOpt = liveOptNow;
         lastKnownActiveCaptionSig = liveSigNow;
       } else {
-        return true;
+        return 'ignored-selection';
       }
     }
 
     const capturedPrimary = extractPrimaryYoutubeLang(langCode);
+    const conflictsWithOriginalTranscript = () => {
+      if (manualOverrideForVideo === videoId || !capturedPrimary) return false;
+      const active = capturedTracksByUrl.get(latestSourceTrackUrl);
+      if (!active || !isProvisionalYoutubeTrack(active)) return false;
+      if (!lockedOriginalPrimaryLangForVideo) {
+        // Audio metadata may itself hydrate after the panel.
+        const { originalPrimaryLang } = resolveTranscriptRecord(active);
+        if (originalPrimaryLang && originalPrimaryLang === extractPrimaryYoutubeLang(active.langCode)) {
+          lockedOriginalPrimaryLangForVideo = originalPrimaryLang;
+          active.originalPrimaryLang = originalPrimaryLang;
+        }
+      }
+      return Boolean(lockedOriginalPrimaryLangForVideo && capturedPrimary !== lockedOriginalPrimaryLangForVideo);
+    };
 
     // If an original-language source is already locked for this video (and user hasn't manually changed track),
     // prevent repeat automatic/sticky foreign captures (or late internal fallbacks) from overwriting it.
@@ -1507,7 +1778,7 @@ export function createYoutubeMainController(
       capturedPrimary !== lockedOriginalPrimaryLangForVideo &&
       hasCapturedBaseTrackForVideo(videoId)
     ) {
-      return true;
+      return 'ignored-selection';
     }
 
     // Smart original-audio-language following: if YouTube's cross-video sticky language or Auto-dubbed
@@ -1580,62 +1851,29 @@ export function createYoutubeMainController(
               ) {
                 return;
               }
-              try {
-                const res = await originalFetchRef(candidateUrl, {
-                  credentials: 'include',
-                  redirect: 'error',
-                });
-                if (
-                  destroyed ||
-                  reqGen !== playbackGeneration ||
-                  reqSelRev !== selectionRevision ||
-                  manualOverrideForVideo === videoId
-                ) {
-                  return;
-                }
-                if (!isResponseSafeForVideo(res, videoId)) {
-                  continue;
-                }
-                const origBody = await res.text();
-                if (
-                  destroyed ||
-                  reqGen !== playbackGeneration ||
-                  reqSelRev !== selectionRevision ||
-                  manualOverrideForVideo === videoId
-                ) {
-                  return;
-                }
-                if (
-                  origBody &&
-                  origBody.trim() &&
-                  handleCapturedTimedText(candidateUrl, origBody, {
-                    fromInternalFallback: true,
-                    expectedGeneration: reqGen,
-                    expectedSelectionRevision: reqSelRev,
-                    lockOriginalPrimary: targetOrigPrimary,
-                  })
-                ) {
-                  return;
-                }
-              } catch {
-                continue;
-              }
+              if (await tryTimedTextCandidate(videoId, candidateUrl, reqGen, reqSelRev, {
+                lockOriginalPrimary: targetOrigPrimary,
+              })) return;
             }
             // Fallback to the originally captured track only if still on the exact same video & selection revision
             if (
               !destroyed &&
               reqGen === playbackGeneration &&
               reqSelRev === selectionRevision &&
-              manualOverrideForVideo !== videoId
+              manualOverrideForVideo !== videoId &&
+              !conflictsWithOriginalTranscript()
             ) {
               commitCapturedRecord(record);
             }
           })();
-          return true;
+          return 'pending';
         }
       }
     }
 
+    // A foreign native capture may lend its POT to the correction above, but
+    // neither its failure path nor an internal foreign fetch may replace the original.
+    if (conflictsWithOriginalTranscript()) return 'ignored-selection';
     if (captureOptions.lockOriginalPrimary && manualOverrideForVideo !== videoId) {
       lockedOriginalPrimaryLangForVideo = captureOptions.lockOriginalPrimary;
     } else if (
@@ -1662,43 +1900,41 @@ export function createYoutubeMainController(
     commitCapturedRecord(record, {
       suppressDirectBroadcast: captureOptions.suppressDirectBroadcast,
     });
-    return true;
+    return 'committed';
   }
 
   function handleCapturedTimedText(
     trackUrl: string,
-    rawBody: string,
+    events: YoutubeRawJson3Event[],
     captureOptions: {
       fromInternalFallback?: boolean;
       expectedGeneration?: number;
       expectedSelectionRevision?: number;
       lockOriginalPrimary?: string;
     } = {},
-  ): boolean {
-    if (destroyed || !rawBody) return false;
-    if (
-      captureOptions.expectedGeneration !== undefined &&
-      captureOptions.expectedGeneration !== playbackGeneration
-    ) {
-      return false;
+  ): CaptureResult {
+    if (destroyed || !events.length) return 'invalid';
+    if ((captureOptions.expectedGeneration !== undefined && captureOptions.expectedGeneration !== playbackGeneration) ||
+        (captureOptions.expectedSelectionRevision !== undefined && captureOptions.expectedSelectionRevision !== selectionRevision)) {
+      return 'ignored-selection';
     }
-    if (
-      captureOptions.expectedSelectionRevision !== undefined &&
-      captureOptions.expectedSelectionRevision !== selectionRevision
-    ) {
-      return false;
-    }
-
-    const events = parseUsableYoutubeTimedTextEvents(rawBody);
-    if (events.length === 0) return false;
 
     const trackVideoId = extractYoutubeVideoId(trackUrl);
     const activeVideoId = resolveActiveYoutubeVideoId();
 
     const videoId = trackVideoId || activeVideoId;
-    if (!videoId) return false;
+    if (!videoId) return 'invalid';
 
     rememberPotForVideo(videoId, trackUrl);
+    // A cached manual switch may select a previously ignored foreign capture.
+    // Retain a bounded set of event references, not another signed GET.
+    if (!hasTranslatedTrackParam(trackUrl)) {
+      const { reusableBase } = ledgerFor(videoId);
+      const key = canonicalKey(trackUrl);
+      reusableBase.delete(key);
+      if (reusableBase.size >= MAX_STASHED_TRACKS_PER_VIDEO) reusableBase.delete(reusableBase.keys().next().value!);
+      reusableBase.set(key, events);
+    }
 
     const langCode = extractLangFromTimedTextUrl(trackUrl);
     const record: CapturedTrackRecord = {
@@ -1706,15 +1942,64 @@ export function createYoutubeMainController(
       langCode,
       trackUrl,
       events,
+      sourceKind: 'timedtext',
+      timingMode: 'explicit',
     };
 
     // Stash early SPA timedtext responses (or out-of-band video tracks) boundedly instead of dropping
     if (trackVideoId && activeVideoId && trackVideoId !== activeVideoId) {
       stashCapturedTrack(record);
-      return true;
+      return 'stashed';
     }
-
+    syncActiveVideoId(videoId);
     return ingestActiveVideoRecord(record, captureOptions);
+  }
+
+  // Reserve native timedtext keys before awaiting response headers or clone.text().
+  // Margin may wait for a player request, but the player never waits for Margin.
+  function observeRequest(url: string, body: unknown) {
+    try {
+      if (!url.includes('timedtext') && !url.includes('get_panel') && !url.includes('get_transcript')) return;
+      const target = new URL(url, win.location.origin);
+      if (target.origin === win.location.origin && (target.pathname === PANEL_PATH || target.pathname === LEGACY_PATH)) {
+        const atSend = resolveActiveYoutubeVideoId();
+        let owner = '';
+        if (typeof body === 'string' && body.length < 100_000) {
+          try {
+            const request = JSON.parse(body);
+            if (transcriptParamsMatchVideo(request?.params, atSend)) owner = atSend;
+          } catch { /* Response may still have explicit segment ownership. */ }
+        }
+        return (status: number, raw: string, _retry?: string | null, finalUrl?: string) => {
+          if (destroyed || status !== 200 || !raw) return;
+          if (finalUrl) {
+            const final = new URL(finalUrl, win.location.origin);
+            if (final.origin !== target.origin || final.pathname !== target.pathname) return;
+          }
+          const parse = target.pathname === PANEL_PATH ? parseModernTranscriptPayload : parseLegacyTranscriptPayload;
+          const parsed = parse(JSON.parse(raw), { expectedVideoId: owner });
+          if (parsed?.videoId) acceptTranscript(parsed);
+        };
+      }
+      if (!isAllowedYoutubeTimedTextUrl(target.href)) return;
+      const videoId = extractYoutubeVideoId(target.href);
+      if (!videoId) return;
+      const ledger = ledgerFor(videoId);
+      const key = canonicalKey(url);
+      let release: (() => void) | undefined;
+      if (!ledger.flights.has(key)) {
+        const native = new Promise<null>((resolve) => { release = () => resolve(null); });
+        registerTimedTextFlight(videoId, url, ledger, native);
+      }
+      return (status: number, raw: string, retry?: string | null, finalUrl?: string) => {
+        release?.();
+        if (destroyed || status < 0 || ledgers.get(videoId) !== ledger ||
+          (finalUrl && !isAllowedYoutubeTimedTextUrl(finalUrl, videoId))) return;
+        const events = status === 200 || status === 0 ? parseUsableYoutubeTimedTextEvents(raw) : [];
+        noteTimedTextResult(videoId, url, ledger, status, events, retry);
+        if (events.length) handleCapturedTimedText(url, events);
+      };
+    } catch { return; }
   }
 
   function installNetworkHooks(): void {
@@ -1725,25 +2010,28 @@ export function createYoutubeMainController(
         input: RequestInfo | URL,
         init?: RequestInit,
       ): Promise<Response> {
-        const response = await originalFetch.call(this, input, init);
+        let observe: ReturnType<typeof observeRequest>;
         try {
-          const url =
-            typeof input === 'string'
-              ? input
-              : input instanceof URL
-                ? input.href
-                : input?.url ?? '';
-          if (isTimedTextUrl(url)) {
-            const cloned = response.clone();
-            void cloned
-              .text()
-              .then((bodyText) => {
-                handleCapturedTimedText(url, bodyText);
-              })
-              .catch(() => {});
-          }
-        } catch {
-          // Never interfere with host fetch
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input?.url ?? '';
+          observe = observeRequest(url, init?.body);
+        } catch { /* Leave host fetch semantics intact. */ }
+        let response: Response;
+        try {
+          response = await originalFetch.call(this, input, init);
+        } catch (error) {
+          observe?.(-1, '');
+          throw error;
+        }
+        if (observe) {
+          const capture = observe;
+          try {
+            if (response.status !== 200) {
+              capture(response.status, '', response.headers?.get('Retry-After'), response.url);
+            } else {
+              void response.clone().text().then((text) => capture(200, text, null, response.url))
+                .catch(() => capture(-1, ''));
+            }
+          } catch { capture(-1, ''); }
         }
         return response;
       };
@@ -1798,45 +2086,34 @@ export function createYoutubeMainController(
       ): void {
         clearXhrListeners(this);
         const trackedUrl = xhrUrls.get(this) ?? '';
-        if (isTimedTextUrl(trackedUrl)) {
+        const capture = observeRequest(trackedUrl, body);
+        if (capture) {
           let active = true;
           const onLoad = () => {
             if (!active) return;
+            active = false;
             cleanup();
             try {
-              if (this.responseType === '' || this.responseType === 'text') {
-                if (this.responseText) {
-                  handleCapturedTimedText(trackedUrl, this.responseText);
-                }
-              } else if (this.responseType === 'json' && this.response) {
-                handleCapturedTimedText(
-                  trackedUrl,
-                  JSON.stringify(this.response),
-                );
-              } else if (
-                this.responseType === 'document' &&
-                this.responseXML &&
-                typeof XMLSerializer !== 'undefined'
-              ) {
-                handleCapturedTimedText(
-                  trackedUrl,
-                  new XMLSerializer().serializeToString(this.responseXML),
-                );
-              } else if (
-                this.responseType === 'arraybuffer' &&
-                this.response instanceof ArrayBuffer &&
-                typeof TextDecoder !== 'undefined'
-              ) {
-                handleCapturedTimedText(
-                  trackedUrl,
-                  new TextDecoder('utf-8').decode(this.response),
-                );
+              const status = this.status;
+              let raw = '';
+              if (status === 429) {
+                capture(status, '', this.getResponseHeader('Retry-After'), this.responseURL);
+                return;
               }
-            } catch {
-              // Ignore XHR inspect failures
-            }
+              if (this.responseType === '' || this.responseType === 'text') {
+                raw = this.responseText || '';
+              } else if (this.responseType === 'json' && this.response) {
+                raw = JSON.stringify(this.response);
+              } else if (this.responseType === 'document' && this.responseXML) {
+                raw = new XMLSerializer().serializeToString(this.responseXML);
+              } else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer) {
+                raw = new TextDecoder('utf-8').decode(this.response);
+              }
+              capture(status, raw, null, this.responseURL);
+            } catch { capture(-1, ''); }
           };
           const cleanup = () => {
+            if (active) capture(-1, '');
             active = false;
             this.removeEventListener('load', onLoad);
             this.removeEventListener('loadend', cleanup);
@@ -1848,7 +2125,11 @@ export function createYoutubeMainController(
           this.addEventListener('load', onLoad, { once: true });
           this.addEventListener('loadend', cleanup, { once: true });
         }
-        origSend.call(this, body);
+        try { origSend.call(this, body); }
+        catch (error) {
+          clearXhrListeners(this);
+          throw error;
+        }
       };
 
       XhrProto.open = hookedOpen;
@@ -1866,6 +2147,7 @@ export function createYoutubeMainController(
   }
 
   function findRecentPerformanceTimedTextUrl(videoId: string): string {
+    const { attempted } = ledgerFor(videoId);
     let fallbackTlangDerivedWithPot = '';
     let fallbackWithoutPot = '';
     try {
@@ -1893,14 +2175,14 @@ export function createYoutubeMainController(
                 pageOrigin,
                 videoId,
               );
-              if (derived && !failedPerfUrlsForVideo.has(derived)) {
+              if (derived && !attempted.has(canonicalKey(derived))) {
                 fallbackTlangDerivedWithPot = derived;
               }
             }
             continue;
           }
 
-          if (failedPerfUrlsForVideo.has(rawName)) {
+          if (attempted.has(canonicalKey(rawName))) {
             continue;
           }
           if (parsed.searchParams.get('pot')) {
@@ -2101,25 +2383,11 @@ export function createYoutubeMainController(
       onlySignedPot?: boolean;
     } = {},
   ): void {
+    const ledger = ledgerFor(videoId);
     const isManualFetch = Boolean(opts.forceManualSelection);
+    if (!subtitlesEnabled || (!isManualFetch && Date.now() < ledger.cooldownUntil)) return;
     const onlySignedPot = Boolean(opts.onlySignedPot) && !isManualFetch;
-    if (
-      !opts.allowRetryNewUrls &&
-      !isManualFetch &&
-      fallbackInspectedForVideo === videoId
-    ) {
-      if (!onlySignedPot || fallbackTriedSignedPotForVideo === videoId) {
-        return;
-      }
-    }
-    if (!isManualFetch && fallbackInFlightForVideo === videoId) {
-      if (opts.allowRetryNewUrls) {
-        scheduleDeferredInitialRetry(videoId, 200, { allowRetryNewUrls: true });
-      } else if (onlySignedPot && fallbackTriedSignedPotForVideo !== videoId) {
-        scheduleDeferredInitialRetry(videoId, 200, { onlySignedPot: true });
-      }
-      return;
-    }
+    if (!isManualFetch && fallbackInFlightForVideo === videoId) return;
 
     const moviePlayer = doc.getElementById('movie_player') as YtPlayerElement | null;
     const playerResp = getPlayerResponseForVideo(moviePlayer, videoId);
@@ -2136,20 +2404,24 @@ export function createYoutubeMainController(
       originalCtx.signedTracks,
     );
 
-    if (!playerResp && mergedTracks.length === 0) {
-      return;
-    }
-
-    if (!isManualFetch) {
-      fallbackInspectedForVideo = videoId;
-      autoFetchAttemptedForVideo = videoId;
-    }
-
-    if (mergedTracks.length === 0) return;
-
     const activeTrackOption =
       (isManualFetch ? manualSelectedCaptionOpt : null) ??
       getActiveCaptionOptionFromPlayer(moviePlayer);
+    const exhausted = () => {
+      let unservable = activeTrackOption?.is_servable === false;
+      try {
+        const server = moviePlayer?.getOption?.('captions', 'serverDefaultTrack') as YoutubeActiveCaptionOption | undefined;
+        unservable ||= server?.is_servable === false;
+      } catch { /* Optional player API. */ }
+      if (!ledger.needsTranscript && !ledger.flights.size && (unservable || ledger.attempted.size > 0)) {
+        tryRecoverTranscriptFallback(videoId);
+      }
+    };
+    // An early player response can precede both tracks and live POT metadata.
+    if (mergedTracks.length === 0) {
+      exhausted();
+      return;
+    }
     const activeSig = getCaptionOptionSignature(activeTrackOption);
     if (activeSig && !lastKnownActiveCaptionSig) {
       lastKnownActiveCaptionSig = activeSig;
@@ -2165,33 +2437,17 @@ export function createYoutubeMainController(
       selectedTrack,
       videoId,
       null,
-      isManualFetch ? undefined : failedFallbackUrlsForVideo,
+      isManualFetch,
     );
     if (onlySignedPot) {
       candidateUrls = candidateUrls.filter((u) => Boolean(extractPotParamsFromUrl(u)));
     }
-    if (candidateUrls.length === 0) return;
-
-    if (
-      !isManualFetch &&
-      onlySignedPot &&
-      !opts.allowRetryNewUrls &&
-      Date.now() < fallbackCooldownUntil
-    ) {
-      scheduleDeferredInitialRetry(
-        videoId,
-        Math.max(40, fallbackCooldownUntil - Date.now() + 20),
-        { onlySignedPot: true },
-      );
+    if (candidateUrls.length === 0) {
+      exhausted();
       return;
     }
 
-    const hasSignedPotCandidate = candidateUrls.some((u) =>
-      Boolean(extractPotParamsFromUrl(u)),
-    );
-    if (!isManualFetch && hasSignedPotCandidate) {
-      fallbackTriedSignedPotForVideo = videoId;
-    }
+    if (!isManualFetch) autoFetchAttemptedForVideo = videoId;
 
     if (isManualFetch) {
       selectionRevision += 1;
@@ -2208,9 +2464,7 @@ export function createYoutubeMainController(
       if (fallbackInFlightToken === myToken) {
         fallbackInFlightForVideo = '';
       }
-      void win
-        .fetch(candidateUrls[0], { credentials: 'include' })
-        .catch(() => {});
+      tryRecoverTranscriptFallback(videoId);
       return;
     }
 
@@ -2225,53 +2479,15 @@ export function createYoutubeMainController(
           ) {
             return;
           }
-          if (!isManualFetch && failedFallbackUrlsForVideo.has(targetUrl)) continue;
-          try {
-            const res = await originalFetchRef(targetUrl, {
-              credentials: 'include',
-              redirect: 'error',
-            });
-            if (
-              destroyed ||
-              reqGen !== playbackGeneration ||
-              reqSelRev !== selectionRevision
-            ) {
-              return;
-            }
-            if (!isResponseSafeForVideo(res, videoId)) {
-              if (!isManualFetch) failedFallbackUrlsForVideo.add(targetUrl);
-              continue;
-            }
-            const bodyText = await res.text();
-            if (
-              destroyed ||
-              reqGen !== playbackGeneration ||
-              reqSelRev !== selectionRevision
-            ) {
-              return;
-            }
-            if (
-              bodyText &&
-              bodyText.trim() &&
-              handleCapturedTimedText(targetUrl, bodyText, {
-                fromInternalFallback: true,
-                expectedGeneration: reqGen,
-                expectedSelectionRevision: reqSelRev,
-              })
-            ) {
-              succeeded = true;
-              return;
-            }
-            if (!isManualFetch) failedFallbackUrlsForVideo.add(targetUrl);
-          } catch {
-            if (!isManualFetch && reqGen === playbackGeneration) {
-              failedFallbackUrlsForVideo.add(targetUrl);
-            }
-          }
+          succeeded = await tryTimedTextCandidate(videoId, targetUrl, reqGen, reqSelRev, { manual: isManualFetch });
+          if (succeeded) return;
         }
       } finally {
         if (fallbackInFlightToken === myToken && fallbackInFlightForVideo === videoId) {
           fallbackInFlightForVideo = '';
+        }
+        if (!succeeded && reqGen === playbackGeneration && reqSelRev === selectionRevision) {
+          tryRecoverTranscriptFallback(videoId);
         }
         // On F5 reload, `ytInitialPlayerResponse` (unsigned) often arrives before `movie_player.getAudioTrack()`
         // hydrates its signed `pot=` URLs. Schedule ONE bounded post-hydration check that ONLY fires if a
@@ -2279,13 +2495,11 @@ export function createYoutubeMainController(
         if (
           !succeeded &&
           !isManualFetch &&
-          !hasSignedPotCandidate &&
           !destroyed &&
           reqGen === playbackGeneration &&
           currentVideoId === videoId &&
           !hasCapturedBaseTrackForVideo(videoId) &&
-          fallbackTriedSignedPotForVideo !== videoId &&
-          perfTriedSignedPotForVideo !== videoId &&
+          ledger.signedAttempts.size === 0 &&
           unsignedHydrationRetryScheduledForVideo !== videoId
         ) {
           unsignedHydrationRetryScheduledForVideo = videoId;
@@ -2308,26 +2522,22 @@ export function createYoutubeMainController(
     }
     promoteStashedTracksForVideo(videoId);
     if (hasCapturedBaseTrackForVideo(videoId)) return;
-
-    let effectiveOnlySignedPot = Boolean(opts.onlySignedPot);
-    if (!opts.allowRetryNewUrls && autoFetchAttemptedForVideo === videoId) {
-      if (
-        fallbackTriedSignedPotForVideo === videoId ||
-        perfTriedSignedPotForVideo === videoId
-      ) {
-        return;
-      }
-      effectiveOnlySignedPot = true;
+    const ledger = ledgerFor(videoId);
+    if (ledger.needsTranscript) tryRecoverTranscriptFallback(videoId);
+    if (Date.now() < ledger.cooldownUntil) return;
+    if (ledger.cooldownUntil) {
+      // A 429 suspended discovery, not the entire playback. Re-inspect metadata
+      // on the next trigger but keep previously attempted keys out of rotation.
+      ledger.cooldownUntil = 0;
+      autoFetchAttemptedForVideo = '';
     }
+
+    const effectiveOnlySignedPot = Boolean(opts.onlySignedPot ||
+      (!opts.allowRetryNewUrls && autoFetchAttemptedForVideo === videoId));
+    if (effectiveOnlySignedPot && ledger.signedAttempts.size >= MAX_SIGNED_ATTEMPTS_PER_VIDEO) return;
     if (fallbackInFlightForVideo === videoId) {
       if (opts.allowRetryNewUrls) {
         scheduleDeferredInitialRetry(videoId, 200, { allowRetryNewUrls: true });
-      } else if (
-        effectiveOnlySignedPot &&
-        fallbackTriedSignedPotForVideo !== videoId &&
-        perfTriedSignedPotForVideo !== videoId
-      ) {
-        scheduleDeferredInitialRetry(videoId, 200, { onlySignedPot: true });
       }
       return;
     }
@@ -2342,10 +2552,11 @@ export function createYoutubeMainController(
 
     // 1. Prefer reverse-scanning PerformanceResourceTiming for YouTube's signed `pot=` timedtext URL
     //    (skipping URLs that already failed, while allowing newly appeared `pot=` URLs after CC toggle).
-    const perfTimedTextUrl = findRecentPerformanceTimedTextUrl(videoId);
+    const perfTimedTextUrl = ledger.signedAttempts.size < MAX_SIGNED_ATTEMPTS_PER_VIDEO
+      ? findRecentPerformanceTimedTextUrl(videoId) : '';
     const perfUrlUsable =
       Boolean(perfTimedTextUrl) &&
-      (!effectiveOnlySignedPot || Boolean(extractPotParamsFromUrl(perfTimedTextUrl)));
+      ((!effectiveOnlySignedPot && ledger.signedAttempts.size === 0) || Boolean(extractPotParamsFromUrl(perfTimedTextUrl)));
     if (perfUrlUsable && originalFetchRef) {
       const perfCandidates: string[] = [];
       const perfBasePrimary = extractPrimaryYoutubeLang(
@@ -2387,7 +2598,6 @@ export function createYoutubeMainController(
               preferredOrig,
               videoId,
               extractPotParamsFromUrl(perfTimedTextUrl),
-              failedPerfUrlsForVideo,
             )) {
               if (!effectiveOnlySignedPot || extractPotParamsFromUrl(origUrl)) {
                 perfCandidates.push(origUrl);
@@ -2400,7 +2610,7 @@ export function createYoutubeMainController(
         }
       }
       if (
-        !failedPerfUrlsForVideo.has(perfTimedTextUrl) &&
+        !ledger.attempted.has(canonicalKey(perfTimedTextUrl)) &&
         !perfCandidates.includes(perfTimedTextUrl) &&
         (!effectiveOnlySignedPot || Boolean(extractPotParamsFromUrl(perfTimedTextUrl)))
       ) {
@@ -2408,25 +2618,10 @@ export function createYoutubeMainController(
       }
 
       if (perfCandidates.length > 0) {
-        if (
-          effectiveOnlySignedPot &&
-          !opts.allowRetryNewUrls &&
-          Date.now() < fallbackCooldownUntil
-        ) {
-          scheduleDeferredInitialRetry(
-            videoId,
-            Math.max(40, fallbackCooldownUntil - Date.now() + 20),
-            { onlySignedPot: true },
-          );
-          return;
-        }
         const reqGen = playbackGeneration;
         const reqSelRev = selectionRevision;
         const myToken = (fallbackInFlightToken += 1);
         autoFetchAttemptedForVideo = videoId;
-        if (perfCandidates.some((u) => Boolean(extractPotParamsFromUrl(u)))) {
-          perfTriedSignedPotForVideo = videoId;
-        }
         fallbackInFlightForVideo = videoId;
         fallbackCooldownUntil = Date.now() + FALLBACK_RETRY_COOLDOWN_MS;
 
@@ -2442,56 +2637,12 @@ export function createYoutubeMainController(
               ) {
                 return;
               }
-              if (failedPerfUrlsForVideo.has(candidateUrl)) continue;
-              const isOrigCandidate =
-                Boolean(origLockLang) && candidateUrl !== perfTimedTextUrl;
-              try {
-                const res = await originalFetchRef(
-                  candidateUrl,
-                  isOrigCandidate
-                    ? { credentials: 'include', redirect: 'error' }
-                    : { credentials: 'include' },
-                );
-                if (
-                  destroyed ||
-                  reqGen !== playbackGeneration ||
-                  reqSelRev !== selectionRevision ||
-                  hasCapturedBaseTrackForVideo(videoId)
-                ) {
-                  return;
-                }
-                if (!isResponseSafeForVideo(res, videoId)) {
-                  failedPerfUrlsForVideo.add(candidateUrl);
-                  continue;
-                }
-                const bodyText = await res.text();
-                if (
-                  destroyed ||
-                  reqGen !== playbackGeneration ||
-                  reqSelRev !== selectionRevision ||
-                  hasCapturedBaseTrackForVideo(videoId)
-                ) {
-                  return;
-                }
-                if (
-                  bodyText &&
-                  bodyText.trim() &&
-                  handleCapturedTimedText(candidateUrl, bodyText, {
-                    fromInternalFallback: true,
-                    expectedGeneration: reqGen,
-                    expectedSelectionRevision: reqSelRev,
-                    ...(isOrigCandidate ? { lockOriginalPrimary: origLockLang } : {}),
-                  })
-                ) {
-                  succeeded = true;
-                  return;
-                }
-                failedPerfUrlsForVideo.add(candidateUrl);
-              } catch {
-                if (reqGen === playbackGeneration) {
-                  failedPerfUrlsForVideo.add(candidateUrl);
-                }
-              }
+              const isOrigCandidate = Boolean(origLockLang) && candidateUrl !== perfTimedTextUrl;
+              succeeded = await tryTimedTextCandidate(videoId, candidateUrl, reqGen, reqSelRev, {
+                performance: !isOrigCandidate,
+                lockOriginalPrimary: isOrigCandidate ? origLockLang : undefined,
+              });
+              if (succeeded) return;
             }
           } finally {
             if (
@@ -2795,6 +2946,7 @@ export function createYoutubeMainController(
           return;
         }
         subtitlesEnabled = !subtitlesEnabled;
+        if (!subtitlesEnabled) cancelTranscriptRecovery();
         syncPlayerButtons();
         postBridgeMessage({
           source: BRAND.ytBridgeSourceMain,
@@ -2842,16 +2994,17 @@ export function createYoutubeMainController(
       if (subBtn.dataset.marginActive !== flag) {
         subBtn.dataset.marginActive = flag;
         subBtn.setAttribute('aria-pressed', flag);
-        const label = isZh
-          ? subtitlesEnabled
-            ? 'Margin 双语字幕：已开启'
-            : 'Margin 双语字幕：已关闭'
-          : subtitlesEnabled
-            ? 'Margin Bilingual Subtitles: On'
-            : 'Margin Bilingual Subtitles: Off';
+        subBtn.replaceChildren(createSubtitleToggleIcon(subtitlesEnabled));
+      }
+      let label = isZh ? 'Margin 双语字幕：已开启' : 'Margin Bilingual Subtitles: On';
+      if (!subtitlesEnabled) label = isZh ? 'Margin 双语字幕：已关闭' : 'Margin Bilingual Subtitles: Off';
+      else if (acquisitionStatus === 'transcript-fallback') label += isZh ? '（视频转录稿恢复）' : ' (Transcript Recovery)';
+      else if (acquisitionStatus === 'unavailable') {
+        label = isZh ? 'Margin 双语字幕：YouTube 字幕暂不可用' : 'Margin Bilingual Subtitles: YouTube Captions Unavailable';
+      }
+      if (subBtn.title !== label) {
         subBtn.title = label;
         subBtn.setAttribute('aria-label', label);
-        subBtn.replaceChildren(createSubtitleToggleIcon(subtitlesEnabled));
       }
     }
 
@@ -3033,6 +3186,7 @@ export function createYoutubeMainController(
 
     if (subtitlesEnabled && currentVideoId) {
       const targetVid = currentVideoId;
+      if (ledgers.get(targetVid)?.needsTranscript) tryRecoverTranscriptFallback(targetVid);
       scheduleTrackedTimeout(() => {
         if (currentVideoId === targetVid) {
           tryFetchInitialCaptionTrackIfMissing(currentVideoId);
@@ -3060,11 +3214,7 @@ export function createYoutubeMainController(
     if (nextVideoId !== currentVideoId && pipPlayer.isActive()) {
       void pipPlayer.close();
     }
-    if (nextVideoId) {
-      syncActiveVideoId(nextVideoId);
-    } else {
-      pipPlayer.clearCueImmediately();
-    }
+    syncActiveVideoId(nextVideoId);
     scheduleScan();
     scheduleTrackedTimeout(scheduleScan, 450);
   }
@@ -3095,6 +3245,7 @@ export function createYoutubeMainController(
       activeIsolatedInstanceId = '';
       isolatedInvalidated = true;
       subtitlesEnabled = false;
+      cancelTranscriptRecovery();
       pipPlayer.clearCueImmediately();
       if (pipPlayer.isActive()) {
         void pipPlayer.close();
@@ -3126,6 +3277,7 @@ export function createYoutubeMainController(
       }
       const settings: SubtitleSettings = data.settings;
       subtitlesEnabled = Boolean(settings.youtubeAutoEnable);
+      if (!subtitlesEnabled) cancelTranscriptRecovery();
       pipPlayer.updateSettings(settings);
       syncPlayerButtons();
       syncNativeCaptionStyleFromPlayer(true);
@@ -3202,9 +3354,7 @@ export function createYoutubeMainController(
     const nextVid =
       extractYoutubeVideoId(win.location?.href ?? '') ||
       (isPlaybackPage() ? resolveActiveYoutubeVideoId() : '');
-    if (nextVid) {
-      syncActiveVideoId(nextVid);
-    }
+    syncActiveVideoId(nextVid);
     scheduleScan();
   }
 
@@ -3212,9 +3362,7 @@ export function createYoutubeMainController(
     const byUrl = new Map<string, CapturedTrackRecord>();
     for (const rec of capturedTracksByUrl.values()) {
       byUrl.set(rec.trackUrl, {
-        videoId: rec.videoId,
-        langCode: rec.langCode,
-        trackUrl: rec.trackUrl,
+        ...rec,
         events: rec.events.map((ev) => ({ ...ev })),
       });
     }
@@ -3222,9 +3370,7 @@ export function createYoutubeMainController(
       for (const rec of perVideo.values()) {
         if (!byUrl.has(rec.trackUrl)) {
           byUrl.set(rec.trackUrl, {
-            videoId: rec.videoId,
-            langCode: rec.langCode,
-            trackUrl: rec.trackUrl,
+            ...rec,
             events: rec.events.map((ev) => ({ ...ev })),
           });
         }
@@ -3236,6 +3382,8 @@ export function createYoutubeMainController(
   function destroy(): void {
     if (destroyed) return;
     destroyed = true;
+    cancelTranscriptRecovery();
+    ledgers.clear();
     playbackGeneration += 1;
     selectionRevision += 1;
     clearDeferredRetryTimer();

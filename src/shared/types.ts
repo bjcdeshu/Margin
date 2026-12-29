@@ -434,15 +434,23 @@ export type YoutubeIsolatedToMainMessage =
       instanceId?: string;
     };
 
+export interface YoutubeCaptionTrackRecord {
+  videoId: string;
+  langCode: string;
+  trackUrl: string;
+  events: YoutubeRawJson3Event[];
+  sourceKind?: 'timedtext' | 'modern-transcript' | 'legacy-transcript';
+  provisional?: boolean;
+  timingMode?: 'explicit' | 'estimated';
+  originalPrimaryLang?: string;
+  manualSelection?: boolean;
+}
+
 export type YoutubeMainBridgeMessage =
-  | {
+  | (YoutubeCaptionTrackRecord & {
       source: 'margin-yt-main';
       type: 'caption-track-captured';
-      videoId: string;
-      langCode: string;
-      trackUrl: string;
-      events: YoutubeRawJson3Event[];
-    }
+    })
   | {
       source: 'margin-yt-main';
       type: 'playhead-tick';

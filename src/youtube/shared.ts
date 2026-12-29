@@ -5,6 +5,7 @@ import type {
   SubtitleSettings,
   SubtitleStylePreset,
   SubtitleTranslationTint,
+  YoutubeCaptionTrackRecord,
   YoutubeMainBridgeMessage,
   YoutubeNativeCaptionTheme,
 } from '@shared/types';
@@ -241,6 +242,26 @@ export type YoutubeExtendedBridgeMessage =
       source: typeof BRAND.ytBridgeSourceMain;
       type: 'main-controller-ready';
     };
+
+export function normalizeYoutubeLangTag(raw?: string | null): string {
+  let value = String(raw ?? '').trim();
+  if (!value) return '';
+  // Strip YouTube vssId prefix (`a.ja`, `t.en`, `.en-US`) and numeric/track suffixes (`ja.4`, `en-US.10`, `.en.CC1`)
+  value = value.replace(/^(?:a\.|t\.|\.)/i, '').split('.')[0] ?? '';
+  value = value.replace(/_/g, '-').trim().toLowerCase();
+  if (!value || value === 'auto' || value === 'und') return '';
+  if (!/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/.test(value)) return '';
+  return value;
+}
+
+export function extractPrimaryYoutubeLang(raw?: string | null): string {
+  return normalizeYoutubeLangTag(raw).split('-')[0] ?? '';
+}
+
+export function isProvisionalYoutubeTrack(track: Partial<YoutubeCaptionTrackRecord>): boolean {
+  return track.provisional === true || track.sourceKind === 'modern-transcript' ||
+    track.sourceKind === 'legacy-transcript';
+}
 
 export function extractYoutubeVideoId(urlLike: string): string {
   if (!urlLike) return '';
