@@ -315,12 +315,12 @@ export class DelimiterPromptCodec implements PromptCodec {
     if (!stripped || items.length === 0) return [];
 
     const allowEmptyFirstSegment = items[0].text.trim() === '';
-    const segments = splitDelimiterSegments(
-      stripped,
-      items.length,
-      options?.assistant,
-      allowEmptyFirstSegment,
-    );
+    // Subtitle slots are positional. A missing/extra delimiter makes every
+    // later timestamp ambiguous. Never use prose overflow recovery here.
+    const segments = options?.scene === 'subtitle'
+      ? stripped.split(resolveSeparatorToken(options.assistant).joinSeparator.trim() || '%%').map((s) => s.trim())
+      : splitDelimiterSegments(stripped, items.length, options?.assistant, allowEmptyFirstSegment);
+    if (options?.scene === 'subtitle' && segments.length !== items.length) return [];
 
     const outputs: BatchItemOutput[] = [];
     for (let i = 0; i < Math.min(items.length, segments.length); i++) {
@@ -367,6 +367,7 @@ export class DelimiterPromptCodec implements PromptCodec {
     return {
       push: (delta: string): BatchItemOutput[] => {
         buffer += delta;
+        if (options?.scene === 'subtitle') return []; // Validate the complete batch in finish().
         if (items.length === 0) {
           return [];
         }

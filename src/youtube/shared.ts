@@ -263,6 +263,12 @@ export function isProvisionalYoutubeTrack(track: Partial<YoutubeCaptionTrackReco
     track.sourceKind === 'legacy-transcript';
 }
 
+export const TRANSCRIPT_SCHEMA_VERSION = 2;
+
+export function isStaleYoutubeTranscript(track: Partial<YoutubeCaptionTrackRecord>): boolean {
+  return isProvisionalYoutubeTrack(track) && track.transcriptSchemaVersion !== TRANSCRIPT_SCHEMA_VERSION;
+}
+
 export function extractYoutubeVideoId(urlLike: string): string {
   if (!urlLike) return '';
   try {
@@ -528,6 +534,37 @@ export function sanitizeSubtitleMarkup(
  */
 export function cleanPipCueText(value: unknown): string {
   return sanitizeSubtitleMarkup(value, { preserveLineBreaks: true });
+}
+
+export const HAS_KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const HIRAGANA = /[\u3040-\u309F\p{Script=Hiragana}]/u;
+const KATAKANA = /[\u30A0-\u30FF\u31F0-\u31FF\uFF66-\uFF9F\p{Script=Katakana}]/u;
+
+function normalizeForEcho(text: string): string {
+  return text.normalize('NFKC').replace(/[\s\p{P}\p{Cf}]/gu, '');
+}
+
+// A model may correct ASR in Japanese instead of translating. Equality alone
+// misses these rewrites. Check Han-only echoes too, ignoring punctuation and
+// width differences, without guessing the language of individual Kanji.
+export function isUsableSubtitleTranslation(source: string, translated: string, target: string): boolean {
+  const clean = sanitizeSubtitleMarkup(translated);
+  if (!clean) return false;
+  if (!normalizeSubtitleTargetLang(target).startsWith('zh')) return true;
+  const sourceText = sanitizeSubtitleMarkup(source);
+  if (normalizeForEcho(clean) === normalizeForEcho(sourceText)) return false;
+
+  // Allow one decorative の and embedded Katakana names only when the
+  // surrounding translation contributes new Han characters.
+  const hiragana = HIRAGANA.test(clean);
+  const katakana = KATAKANA.test(clean);
+  if (!hiragana && !katakana) return true;
+  if (hiragana && HIRAGANA.test(clean.replace(/([\u4E00-\u9FFF])の(?=[\u4E00-\u9FFF])/u, '$1'))) return false;
+  const newHan = new Set((clean.match(/[\u4E00-\u9FFF]/gu) ?? []).filter(c => !sourceText.includes(c)));
+  if (newHan.size < 2) return false;
+  if (!katakana) return true;
+  const letters = clean.normalize('NFKC').match(/\p{L}/gu) ?? [];
+  return letters.filter(c => KATAKANA.test(c)).length < letters.length * 0.65;
 }
 
 function toFiniteOrNull(value: unknown): number | null {
@@ -1112,7 +1149,8 @@ export function normalizeActiveCueState(
   const original = cleanPipCueText(input?.original);
   let translated = cleanPipCueText(input?.translated);
 
-  if (translated && translated === original) {
+  if (translated && (translated === original ||
+    !isUsableSubtitleTranslation(original, translated, input?.targetLang ?? 'zh-CN'))) {
     translated = '';
   }
 

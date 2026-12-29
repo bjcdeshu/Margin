@@ -154,6 +154,8 @@ const EXCLUDED_DATA_TESTIDS: ReadonlySet<string> = new Set([
 ]);
 
 const EXCLUDED_ELEMENT_IDS: ReadonlySet<string> = new Set([
+  'movie_player',
+  'margin-subtitle-overlay-host',
   'channel-name',
   'owner-sub-count',
   'subscriber-count',
@@ -178,6 +180,7 @@ const EXCLUDED_ELEMENT_CLASSES: ReadonlySet<string> = new Set([
   'monaco-editor',
   'ace_editor',
   'x-middot-group',
+  'html5-video-player',
   'ytp-caption-window-container',
   'ytp-chrome-controls',
   'ytp-chrome-top-buttons',

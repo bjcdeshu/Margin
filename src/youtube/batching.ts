@@ -10,7 +10,9 @@ import type {
   TranslateBatchRequest,
   TranslateBatchResponse,
 } from '@shared/types';
-import { sanitizeSubtitleMarkup } from './shared';
+import {
+  extractPrimaryYoutubeLang, HAS_KANA, isUsableSubtitleTranslation, normalizeSubtitleTargetLang, sanitizeSubtitleMarkup,
+} from './shared';
 
 export const DEFAULT_SUBTITLE_BATCH_COUNT = 17;
 export const DEFAULT_SUBTITLE_MAX_CHARS = 4_096;
@@ -210,7 +212,7 @@ export function buildSubtitleBatchRequest(
   for (let i = 0; i < params.entries.length; i += 1) {
     const entry = params.entries[i];
     const cleanText = sanitizeSubtitleMarkup(entry.cue.text);
-    if (!cleanText) continue;
+    if (!cleanText || /^(?:&nbsp;\s*)+$/i.test(cleanText)) continue;
     const id = items.length + 1;
     idToCueIndex.set(id, entry.cueIndex);
     cueIndices.push(entry.cueIndex);
@@ -222,11 +224,16 @@ export function buildSubtitleBatchRequest(
   }
 
   const pageUrl = params.pageUrl || 'https://www.youtube.com/';
+  const japaneseToChinese = params.fromLang === 'ja' &&
+    normalizeSubtitleTargetLang(params.toLang).startsWith('zh');
   const context: PageContextPayload = {
     url: pageUrl,
     domain: safeDomainFromUrl(pageUrl),
     title: params.videoTitle,
-    styleGuide: SUBTITLE_ANTI_SPILLOVER_STYLE_GUIDE,
+    styleGuide: japaneseToChinese
+      ? SUBTITLE_ANTI_SPILLOVER_STYLE_GUIDE +
+        ' The source is Japanese, including Kanji-only cues. Translate every cue into Chinese. Never return corrected Japanese. Preserve Japanese brand names only within translated Chinese prose.'
+      : SUBTITLE_ANTI_SPILLOVER_STYLE_GUIDE,
   };
 
   const request: TranslateBatchRequest = {
@@ -258,8 +265,10 @@ export function applySubtitleBatchResponse(
   cues: SubtitleCue[],
   response: Pick<TranslateBatchResponse, 'ok' | 'items'> | { ok?: boolean; items: readonly BatchItemOutput[] },
   idToCueIndex: ReadonlyMap<number, number>,
+  targetLang = 'zh-CN',
 ): number[] {
-  if (response.ok === false || !Array.isArray(response.items)) {
+  // Even failed provider batches may include finalized cache hits.
+  if (!Array.isArray(response.items)) {
     return [];
   }
 
@@ -275,7 +284,7 @@ export function applySubtitleBatchResponse(
     if (targetCueIndex < 0 || targetCueIndex >= cues.length) continue;
 
     const cleaned = cleanTranslatedCueText(item.trans);
-    if (!cleaned) continue;
+    if (item.partial || !isUsableSubtitleTranslation(cues[targetCueIndex].text, cleaned, targetLang)) continue;
 
     seenIds.add(item.id);
     cues[targetCueIndex] = {
@@ -394,7 +403,21 @@ export function planSubtitleBatches(params: {
   };
 }
 
-type CueDispatchStatus = 'pending' | 'inflight' | 'done' | 'failed';
+type CueDispatchStatus = 'pending' | 'repair' | 'inflight' | 'done' | 'failed';
+
+function inferJapaneseTrack(cues: readonly SubtitleCue[]): string {
+  let total = 0;
+  let kana = 0;
+  let hiragana = false;
+  for (const { text } of cues) {
+    if (!text.trim()) continue;
+    total++;
+    if (!HAS_KANA.test(text)) continue;
+    kana++;
+    hiragana ||= /\p{Script=Hiragana}/u.test(text);
+  }
+  return hiragana && (kana >= total * 0.2 || (kana >= 3 && kana >= total * 0.15)) ? 'ja' : '';
+}
 
 /**
  * Stateful playhead-priority subtitle translation scheduler:
@@ -419,6 +442,7 @@ export class SubtitleBatchScheduler {
 
   private sessionId = 0;
   private videoKey = '';
+  private sourceLangHint = '';
   private cues: SubtitleCue[] = [];
   private statuses: CueDispatchStatus[] = [];
   private failureCounts: number[] = [];
@@ -474,7 +498,7 @@ export class SubtitleBatchScheduler {
         (next.providerId !== undefined && next.providerId !== prevProviderId))
     ) {
       const stripped = this.cues.map(({ trans: _ignored, ...rest }) => ({ ...rest }));
-      this.loadCues(this.videoKey, stripped, this.playheadMs);
+      this.loadCues(this.videoKey, stripped, this.playheadMs, this.sourceLangHint);
       return;
     }
 
@@ -485,14 +509,24 @@ export class SubtitleBatchScheduler {
     videoKey: string,
     cues: readonly SubtitleCue[],
     initialTimeMs = 0,
+    sourceLangHint = '',
   ): void {
     this.cancelAll();
     this.videoKey = videoKey;
-    this.cues = cues.map((c) => ({ ...c }));
+    this.sourceLangHint = extractPrimaryYoutubeLang(sourceLangHint) || inferJapaneseTrack(cues);
+    this.cues = cues.map((c) => this.copyCue(c));
     this.statuses = this.cues.map((c) => (c.trans ? 'done' : 'pending'));
     this.failureCounts = this.cues.map(() => 0);
     this.playheadMs = Math.max(0, Number.isFinite(initialTimeMs) ? initialTimeMs : 0);
     this.pump();
+  }
+
+  private copyCue(cue: SubtitleCue): SubtitleCue {
+    const copy = { ...cue };
+    if (copy.trans && !isUsableSubtitleTranslation(copy.text, copy.trans, this.config.toLang)) {
+      delete copy.trans;
+    }
+    return copy;
   }
 
   /**
@@ -526,7 +560,7 @@ export class SubtitleBatchScheduler {
       const safeStart = Math.max(lastStartMs, raw.tStartMs);
       lastStartMs = safeStart;
       const copy: SubtitleCue = {
-        ...raw,
+        ...this.copyCue(raw),
         tStartMs: safeStart,
       };
       this.cues.push(copy);
@@ -687,7 +721,7 @@ export class SubtitleBatchScheduler {
     }
 
     // 2. Only when immediate batches are clear, sequentially pre-translate 1 lookahead batch at a time
-    if (
+    while (
       this.config.preTranslate &&
       this.inflightImmediate === 0 &&
       this.inflightLookahead === 0
@@ -704,9 +738,8 @@ export class SubtitleBatchScheduler {
       });
       const nextLookahead =
         plan.immediateBatches[0] ?? plan.lookaheadBatches[0];
-      if (nextLookahead && nextLookahead.length > 0) {
-        this.dispatchBatch(nextLookahead, 'lookahead');
-      }
+      if (!nextLookahead?.length) break;
+      this.dispatchBatch(nextLookahead, 'lookahead');
     }
 
     this.checkIdle();
@@ -719,18 +752,27 @@ export class SubtitleBatchScheduler {
     const activeSession = this.sessionId;
     const signal = this.abortController.signal;
 
+    // Retry rejected/omitted slots independently, through the normal priority
+    // and concurrency gates. Never replay successful neighbors.
+    const firstRetry = entries.findIndex((e) => this.statuses[e.cueIndex] === 'repair');
+    if (firstRetry >= 0) entries = entries.slice(0, firstRetry || 1);
     const built = buildSubtitleBatchRequest({
       entries,
-      fromLang: this.config.fromLang,
+      fromLang: this.config.fromLang === 'auto' && this.sourceLangHint === 'ja'
+        ? 'ja' : this.config.fromLang,
       toLang: this.config.toLang,
       providerId: this.config.providerId,
       pageUrl: this.config.pageUrl,
       videoTitle: this.config.videoTitle,
     });
 
-    for (const idx of built.cueIndices) {
-      this.statuses[idx] = 'inflight';
+    // Sanitizing may have removed some or all planned cues. Advance past them
+    // before the pump replans, including when there is nothing to dispatch.
+    const dispatched = new Set(built.cueIndices);
+    for (const { cueIndex } of entries) {
+      this.statuses[cueIndex] = dispatched.has(cueIndex) ? 'inflight' : 'done';
     }
+    if (dispatched.size === 0) return;
 
     if (priority === 'immediate') {
       this.inflightImmediate += 1;
@@ -746,6 +788,7 @@ export class SubtitleBatchScheduler {
           this.cues,
           response,
           built.idToCueIndex,
+          built.request.toLang,
         );
         const updatedSet = new Set(updated);
 
@@ -754,18 +797,22 @@ export class SubtitleBatchScheduler {
             this.failureCounts[idx] = 0;
             this.statuses[idx] = 'done';
           } else {
-            // Track bounded per-cue failure count; stays failed until seek/cancelAll up to maxCueRetries
             this.failureCounts[idx] = (this.failureCounts[idx] ?? 0) + 1;
-            this.statuses[idx] = 'failed';
+            // One automatic repair for invalid output. Network/provider errors
+            // and further failures keep the existing bounded seek retry policy.
+            const repair = response.ok || response.error?.code === 'INVALID_CODEC_OUTPUT';
+            this.statuses[idx] = repair && this.maxCueRetries > 0 && this.failureCounts[idx] === 1
+              ? 'repair' : 'failed';
           }
         }
 
         if (!response.ok) {
           this.onBatchError?.(
             response.error ?? new Error('Subtitle batch failed'),
-            built.cueIndices,
+            built.cueIndices.filter(idx => !updatedSet.has(idx)),
           );
-        } else if (updated.length > 0) {
+        }
+        if (updated.length > 0) {
           this.onCuesUpdated?.(updated, this.cues);
         }
       })

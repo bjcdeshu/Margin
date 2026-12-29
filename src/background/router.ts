@@ -18,6 +18,7 @@ import { BRAND } from '@shared/brand';
 import { resolveProviderIdForScene } from '@shared/constants';
 import { sendTabCommand } from '@shared/messaging';
 import { appendDiagnosticSnapshot, getMarginConfig } from '@shared/storage';
+import { isUsableSubtitleTranslation } from '../youtube/shared';
 import type {
   BatchItemInput,
   BatchItemOutput,
@@ -364,6 +365,8 @@ export async function handleTranslateBatch(
 
   const cache = env.translationCache ?? backgroundTranslationCache;
   const useCache = shouldUseTranslationCache(request.scene);
+  const acceptable = (item: BatchItemInput, trans: string) =>
+    request.scene !== 'subtitle' || isUsableSubtitleTranslation(item.text, trans, request.toLang);
 
   const finalizedEmittedIds = new Set<number>();
   const lastPartialEmittedById = new Map<number, string>();
@@ -467,7 +470,7 @@ export async function handleTranslateBatch(
   for (const item of request.items) {
     const key = cacheKeysByItemId.get(item.id)!;
     const hit = hitsMap.get(key);
-    if (hit !== undefined) {
+    if (hit !== undefined && acceptable(item, hit)) {
       const outItem: BatchItemOutput = { id: item.id, trans: hit };
       resolvedOutputs.set(item.id, outItem);
       emitItemReady(outItem);
@@ -509,16 +512,20 @@ export async function handleTranslateBatch(
       knownSecrets: provider.apiKeys,
     });
 
+  const orderedItems = () => request.items
+    .map((it) => resolvedOutputs.get(it.id))
+    .filter((it): it is BatchItemOutput => it !== undefined && !it.partial);
+  // Keep the upstream error for retry policy, but don't discard independent
+  // cache hits or completed singleflight neighbors on the subtitle timeline.
+  const itemsOnFailure = () => request.scene === 'subtitle' ? orderedItems() : [];
+
   if (missGroupsByKey.size === 0) {
-    const orderedCached = request.items
-      .map((it) => resolvedOutputs.get(it.id))
-      .filter((it): it is BatchItemOutput => it !== undefined);
     return {
       ok: true,
       requestId: request.requestId,
       providerId: provider.id,
       model: provider.model,
-      items: orderedCached,
+      items: orderedItems(),
       diagnostic: buildSyntheticSuccessDiagnostic(),
     };
   }
@@ -586,6 +593,8 @@ export async function handleTranslateBatch(
         onItemReady: (repItem) => {
           const entry = entryByRepId.get(repItem.id);
           if (!entry) return;
+          // Subtitles must first pass final slot alignment and language checks.
+          if (request.scene === 'subtitle' && (repItem.partial || !acceptable(entry.representative, repItem.trans))) return;
 
           // Fan out partial & final streaming events to ALL matching duplicate item IDs in this batch
           for (const dup of entry.dupItems) {
@@ -639,9 +648,10 @@ export async function handleTranslateBatch(
 
       for (const outItem of execResult.items) {
         if (outItem.partial) continue;
-        finalizedRepMap.set(outItem.id, outItem);
         const entry = entryByRepId.get(outItem.id);
-        if (entry && outItem.trans.trim() !== '') {
+        if (!entry || !acceptable(entry.representative, outItem.trans)) continue;
+        finalizedRepMap.set(outItem.id, outItem);
+        if (outItem.trans.trim() !== '') {
           writeBatch.push({
             key: entry.key,
             value: outItem.trans,
@@ -720,7 +730,7 @@ export async function handleTranslateBatch(
       // Check synchronous L1 cache first in case a peer just finished on a prior microtask
       const cachedNow =
         cache.getClearEpoch() === cacheEpoch ? cache.get(key) : undefined;
-      if (cachedNow !== undefined) {
+      if (cachedNow !== undefined && acceptable(dupItems[0], cachedNow)) {
         for (const dup of dupItems) {
           const dupOut: BatchItemOutput = { id: dup.id, trans: cachedNow };
           resolvedOutputs.set(dup.id, dupOut);
@@ -865,7 +875,7 @@ export async function handleTranslateBatch(
             cache.getClearEpoch() === cacheEpoch
               ? cache.get(sub.key)
               : undefined;
-          if (lateCached !== undefined) {
+          if (lateCached !== undefined && acceptable(sub.dupItems[0], lateCached)) {
             for (const dup of sub.dupItems) {
               const dupOut: BatchItemOutput = { id: dup.id, trans: lateCached };
               resolvedOutputs.set(dup.id, dupOut);
@@ -914,7 +924,7 @@ export async function handleTranslateBatch(
       requestId: request.requestId,
       providerId: provider.id,
       model: provider.model,
-      items: [],
+      items: itemsOnFailure(),
       diagnostic: lastExecResult.diagnostic,
       error: lastExecResult.error,
     };
@@ -935,7 +945,7 @@ export async function handleTranslateBatch(
         requestId: request.requestId,
         providerId: provider.id,
         model: provider.model,
-        items: [],
+        items: itemsOnFailure(),
         diagnostic: rescueOutcome.execResult.diagnostic,
         error: rescueOutcome.execResult.error,
       };
@@ -949,7 +959,7 @@ export async function handleTranslateBatch(
           requestId: request.requestId,
           providerId: provider.id,
           model: provider.model,
-          items: [],
+          items: itemsOnFailure(),
           diagnostic: subErr.diagnostic,
           error: subErr.batchError,
         };
@@ -984,7 +994,7 @@ export async function handleTranslateBatch(
         requestId: request.requestId,
         providerId: provider.id,
         model: provider.model,
-        items: [],
+        items: itemsOnFailure(),
         diagnostic: fallbackDiag,
         error: {
           code: 'RESCUE_FAILED',
@@ -995,21 +1005,12 @@ export async function handleTranslateBatch(
     }
   }
 
-  // Merge cached + singleflight-coalesced + freshly translated outputs preserving original `request.items` slot order
-  const mergedItems: BatchItemOutput[] = [];
-  for (const reqItem of request.items) {
-    const hit = resolvedOutputs.get(reqItem.id);
-    if (hit && !hit.partial) {
-      mergedItems.push(hit);
-    }
-  }
-
   return {
     ok: true,
     requestId: request.requestId,
     providerId: provider.id,
     model: provider.model,
-    items: mergedItems,
+    items: orderedItems(),
     diagnostic: lastExecResult?.diagnostic ?? buildSyntheticSuccessDiagnostic(),
   };
 }

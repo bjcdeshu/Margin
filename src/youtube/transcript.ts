@@ -1,9 +1,10 @@
 import type { YoutubeRawJson3Event } from '@shared/types';
-import { sanitizeSubtitleMarkup } from './shared';
+import { sanitizeSubtitleMarkup, TRANSCRIPT_SCHEMA_VERSION } from './shared';
 
 export const MODERN_TRANSCRIPT_PANEL = 'PAmodern_transcript_view';
 const LEGACY_PANEL = 'engagement-panel-searchable-transcript';
-const MAX_SEGMENTS = 10_000;
+const MAX_RAW_TRANSCRIPT_SEGMENTS = 10_000;
+const MAX_GENERATED_TRANSCRIPT_CUES = 40_000;
 type Data = Record<string, unknown>;
 type PolymerElement = Element & { data?: unknown; __data?: { data?: unknown } };
 
@@ -14,6 +15,7 @@ export interface ParsedYoutubeTranscript {
   sourceKind: 'modern-transcript' | 'legacy-transcript';
   timingMode: 'estimated' | 'explicit';
   provisional: true;
+  transcriptSchemaVersion: typeof TRANSCRIPT_SCHEMA_VERSION;
 }
 
 interface ParseOptions {
@@ -139,21 +141,120 @@ export function parseTranscriptDisplayTimestamp(raw: unknown): number | null {
   return Number.isSafeInteger(ms) ? ms : null;
 }
 
+const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}ー]/u;
+const SENTENCE = /[。！？!?.\n]/u;
+const CLAUSE = /[、，,；;：:…—]/u;
+const CLOSER = /[」』”’）)\]】》〉"']/u;
+const MIN_SUB_CUE_MS = 800;
+const MAX_WIDTH = 38 * 5;
+
+function displayWidth(c: string): number {
+  return CJK.test(c) || /[、。，；：！？…—「」『』（）【】]/u.test(c) ? 5 : 2;
+}
+
+// Use the same speech model for the whole row and its pieces. Only the whole
+// row gets a display tail, otherwise every split would lengthen the speech.
+function readingWeightMs(text: string): number {
+  let ms = 0;
+  for (const [part] of text.matchAll(/\p{Script=Latin}+|[。！？!?.\n]+|[、，,；;：:…—]+|./gu)) {
+    if (CJK.test(part)) ms += 1000 / 5.5;
+    else if (SENTENCE.test(part)) ms += 300;
+    else if (CLAUSE.test(part)) ms += 150;
+    else if (/\s/u.test(part)) ms += 40;
+    else if (/\p{N}/u.test(part)) ms += 160;
+    else if (/\p{Script=Latin}/u.test(part)) ms += Math.max(160, part.length * 1000 / 15);
+    else if (!CLOSER.test(part)) ms += 70;
+  }
+  return Math.max(1, ms);
+}
+
+function availableSpanMs(startMs: number, nextStartMs?: number, videoDurationMs?: number): number {
+  const next = nextStartMs !== undefined && nextStartMs > startMs ? nextStartMs : Infinity;
+  const end = videoDurationMs !== undefined && Number.isFinite(videoDurationMs) ? videoDurationMs : Infinity;
+  return Math.max(0, Math.floor(Math.min(next, end) - startMs));
+}
+
 export function estimateTranscriptDurationMs(
   text: string, startMs: number, nextStartMs?: number, videoDurationMs?: number,
 ): number {
-  let cjk = 0;
-  let other = 0;
-  for (const char of text) {
-    if (/\s/u.test(char)) continue;
-    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char)) cjk++;
-    else other++;
+  const tail = /[。！？!?.]$/u.test(text) ? 1200 : 650;
+  const reading = Math.max(1400, Math.round(readingWeightMs(text) + tail));
+  const available = availableSpanMs(startMs, nextStartMs, videoDurationMs);
+  // Absorb rounding gaps near the next speech boundary, never a B-roll pause.
+  return available <= reading + Math.min(500, reading * 0.1) ? available : reading;
+}
+
+// Plan breaks over a bounded window of at most 95 graphemes (38 full-width
+// units). Looking ahead avoids stranding a short last word or interjection.
+const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+function splitTranscriptSegmentIntoSubCues(text: string, startMs: number, spanMs: number): YoutubeRawJson3Event[] {
+  if (spanMs <= 0) return [];
+  const chars = Array.from(graphemes.segment(text), (s) => s.segment);
+  const n = chars.length;
+  const width = chars.map(displayWidth);
+  const cost = new Float64Array(n + 1);
+  const next = new Uint32Array(n);
+  let last = '';
+  const penalty = chars.map((c, i) => {
+    if (!CLOSER.test(c) && c !== ' ') last = c;
+    const after = chars[i + 1];
+    if (!after) return 0;
+    if (CLOSER.test(after) || SENTENCE.test(after) || CLAUSE.test(after) || /\s/u.test(after)) return 2000;
+    if (SENTENCE.test(last) && !(c === '.' && /\d/u.test(after))) return 0;
+    if (CLAUSE.test(last)) return 70;
+    if (c === ' ') return 140;
+    return 240;
+  });
+  // Minimize raggedness around 22 CJK / 55 Latin characters, preferring
+  // complete sentences, then clauses, then words, then a safe hard break.
+  for (let i = n - 1; i >= 0; i--) {
+    cost[i] = Infinity;
+    let units = 0;
+    let crossed = 0;
+    for (let j = i; j < n; j++) {
+      units += width[j];
+      if (units > MAX_WIDTH) break;
+      const length = units / 5;
+      const sizePenalty = length < 6 ? 3000 : length > 34 ? 150 : 0;
+      const score = cost[j + 1] + penalty[j] + crossed + (length - 22) ** 2 + sizePenalty;
+      if (score < cost[i]) {
+        cost[i] = score;
+        next[i] = j + 1;
+      }
+      if (penalty[j] === 0) crossed += 240;
+    }
   }
-  const estimate = Math.round(650 + (cjk / 5.5 + other / 15) * 1000);
-  const reading = Math.min(6500, Math.max(1400, estimate));
-  const gap = nextStartMs !== undefined && nextStartMs > startMs ? nextStartMs - startMs : Infinity;
-  const remaining = videoDurationMs !== undefined && videoDurationMs > startMs ? videoDurationMs - startMs : Infinity;
-  return Math.max(100, Math.min(reading, gap, remaining));
+
+  const parts: string[] = [];
+  for (let i = 0; i < n; i = next[i]) {
+    const part = chars.slice(i, next[i]).join('');
+    if (part.trim()) parts.push(part);
+  }
+  // With very close timestamps, merge adjacent fragments while they still fit.
+  // A malformed row with fewer milliseconds than fragments has no finer timebase.
+  if (parts.length > spanMs) return [{ tStartMs: startMs, dDurationMs: spanMs, segs: [{ utf8: text }] }];
+  for (let i = parts.length - 1; i > 0 && spanMs < parts.length * MIN_SUB_CUE_MS; i--) {
+    const joined = parts[i - 1] + parts[i];
+    if (Array.from(joined).reduce((sum, c) => sum + displayWidth(c), 0) <= MAX_WIDTH) {
+      parts.splice(i - 1, 2, joined);
+    }
+  }
+  const weights = parts.map(readingWeightMs);
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  const minimum = Math.min(MIN_SUB_CUE_MS, Math.floor(spanMs / parts.length));
+  const events: YoutubeRawJson3Event[] = [];
+  let elapsed = 0;
+  let cumulative = 0;
+  for (let i = 0; i < parts.length; i++) {
+    cumulative += weights[i];
+    const remaining = parts.length - i - 1;
+    const end = Math.min(spanMs - remaining * minimum,
+      Math.max(elapsed + minimum, Math.round(spanMs * cumulative / total)));
+    const utf8 = parts[i].trim().replace(/\n/g, ' ');
+    events.push({ tStartMs: startMs + elapsed, dDurationMs: end - elapsed, segs: [{ utf8 }] });
+    elapsed = end;
+  }
+  return events;
 }
 
 function segmentText(value: unknown): string {
@@ -166,7 +267,7 @@ function segmentText(value: unknown): string {
       if (text.length >= 8192) break;
     }
   }
-  return sanitizeSubtitleMarkup(text.slice(0, 8192));
+  return sanitizeSubtitleMarkup(text.slice(0, 8192), { preserveLineBreaks: true });
 }
 
 function watchEndpoint(source?: Data): Data | undefined {
@@ -205,7 +306,7 @@ function parseTranscript(payload: unknown, options: ParseOptions, modern: boolea
   try {
     checkOwner(object(payload)?.videoId);
     walk(payload, (node) => {
-      if (invalid || examined >= MAX_SEGMENTS) return 'stop';
+      if (invalid || examined >= MAX_RAW_TRANSCRIPT_SEGMENTS) return 'stop';
       if (modern && node.panelId !== undefined && node.panelId !== MODERN_TRANSCRIPT_PANEL) return 'skip';
       readLanguage(node);
       if (!modern) {
@@ -228,7 +329,7 @@ function parseTranscript(payload: unknown, options: ParseOptions, modern: boolea
       if (!Array.isArray(contents)) return 'skip';
       readLanguage(marker);
       for (const content of contents) {
-        if (++examined > MAX_SEGMENTS) return 'stop';
+        if (++examined > MAX_RAW_TRANSCRIPT_SEGMENTS) return 'stop';
         const segment = object(object(content)?.transcriptSegmentViewModel);
         if (!segment) continue;
         readLanguage(segment);
@@ -250,16 +351,21 @@ function parseTranscript(payload: unknown, options: ParseOptions, modern: boolea
   if (invalid || !rows.size) return null;
   const starts = [...rows.keys()].sort((a, b) => a - b);
   let estimated = false;
-  const events = starts.map((tStartMs, i) => {
+  const events: YoutubeRawJson3Event[] = [];
+  for (const [i, tStartMs] of starts.entries()) {
     const { texts, end } = rows.get(tStartMs)!;
     const utf8 = [...texts].join(' ');
     if (end <= tStartMs) estimated = true;
-    const dDurationMs = end > tStartMs ? end - tStartMs
+    const segmentSpeechSpanMs = end > tStartMs
+      ? Math.min(end - tStartMs, availableSpanMs(tStartMs, starts[i + 1], options.videoDurationMs))
       : estimateTranscriptDurationMs(utf8, tStartMs, starts[i + 1], options.videoDurationMs);
-    return { tStartMs, dDurationMs, segs: [{ utf8 }] };
-  });
+    events.push(...splitTranscriptSegmentIntoSubCues(utf8, tStartMs, segmentSpeechSpanMs));
+    if (events.length > MAX_GENERATED_TRANSCRIPT_CUES) return null;
+  }
+  if (!events.length) return null;
   return {
     videoId, events, langCode: langCode || options.fallbackLangCode || 'auto', provisional: true,
+    transcriptSchemaVersion: TRANSCRIPT_SCHEMA_VERSION,
     sourceKind: modern ? 'modern-transcript' : 'legacy-transcript',
     timingMode: estimated ? 'estimated' : 'explicit',
   };

@@ -1361,6 +1361,45 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     controller.destroy();
   });
 
+  it.each([
+    ['ja-JP', 'en', '最高', 'ja'],
+    ['en-US', 'ja', 'This is のど飴', 'auto'],
+    ['', 'ja_JP', '重慶到着', 'ja'],
+  ])('uses HTML5 language "%s" before track srclang "%s" for %s', async (language, srclang, text, expected) => {
+    setTestUrl('https://x.com/home');
+    const picked = createSpiedTextTrack({ language, initialMode: 'showing',
+      cues: language ? [{ startTime: 0, endTime: 5, text }] : [] });
+    const video = createXVideoElement({
+      muted: false, paused: false, currentTime: 1, currentSrc: 'https://video.example/movie.mp4',
+      rect: { top: 143, left: 238, width: 502, height: 283 },
+      textTracks: createFakeTrackList([picked.track]).list,
+    });
+    const el = document.createElement('track');
+    el.kind = 'subtitles';
+    el.srclang = srclang;
+    el.src = 'https://x.com/captions/movie.vtt';
+    video.appendChild(el);
+    document.body.appendChild(video);
+    const fetcher = vi.spyOn(window, 'fetch').mockImplementation(async () =>
+      new Response('WEBVTT\n\n00:00:00.000 --> 00:00:05.000\n' + text));
+    const translateBatch = vi.fn(async (req: TranslateBatchRequest) => ({
+      ok: true, requestId: req.requestId, providerId: 'mock', model: 'mock',
+      items: req.items.map(({ id }) => ({ id, trans: '中文译文' })), diagnostic: {} as never,
+    }));
+    const controller = createSubtitleIsolatedController({
+      loadConfig: async () => createDefaultMarginConfig(), subscribeConfig: () => () => {}, translateBatch,
+    });
+    try {
+      await controller.start();
+      await vi.advanceTimersByTimeAsync(60);
+      expect(translateBatch.mock.calls[0]?.[0].fromLang).toBe(expected);
+      expect(controller.getCues()[0]?.text).toBe(text);
+    } finally {
+      controller.destroy();
+      fetcher.mockRestore();
+    }
+  });
+
   it('rebases SMPTE 01:00:00 on native <track> hydration and preserves in-flight/cached .vtt translations without key-switch resets', async () => {
     setTestUrl('https://x.com/DariaIv27369195/status/19920099');
 

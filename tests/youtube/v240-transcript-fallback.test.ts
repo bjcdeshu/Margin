@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BRAND } from '@shared/brand';
 import { createDefaultMarginConfig } from '@shared/constants';
 import type { MarginConfig, TranslateBatchRequest } from '@shared/types';
+import { WebpageRenderer } from '../../src/content/renderer';
 import {
-  buildCanonicalTimedTextKey, createYoutubeMainController, SUBTITLE_TOGGLE_BUTTON_ID,
+  bootYoutubeMainEntry, buildCanonicalTimedTextKey, createYoutubeMainController,
+  MAIN_CONTROLLER_KEY, SUBTITLE_TOGGLE_BUTTON_ID,
   type YoutubeMainController,
 } from '../../src/youtube/main-entry';
 import {
@@ -77,7 +79,7 @@ function start(fetcher: (url: string, init?: RequestInit) => Promise<Response>) 
 function translateMock() {
   return vi.fn(async (req: TranslateBatchRequest) => ({
     ok: true, requestId: req.requestId, providerId: 'mock', model: 'mock', diagnostic: {} as never,
-    items: req.items.map((item) => ({ id: item.id, trans: `译:${item.text}` })),
+    items: req.items.map((item) => ({ id: item.id, trans: item.text === 'こんにちは' ? '大家好' : '下一幕' })),
   }));
 }
 const button = () => document.getElementById(SUBTITLE_TOGGLE_BUTTON_ID) as HTMLButtonElement;
@@ -100,6 +102,7 @@ beforeEach(() => {
 afterEach(() => {
   isolated?.destroy();
   main?.destroy();
+  delete (window as unknown as Record<string, unknown>)[MAIN_CONTROLLER_KEY];
   isolated = undefined;
   main = undefined;
   vi.restoreAllMocks();
@@ -148,9 +151,9 @@ describe('v2.4.0 bounded transcript adapters', () => {
       { ...event('A B'), dDurationMs: 480 }, { ...event('こんにちは', 480), dDurationMs: 1559 },
       { ...event('説明', 14000), dDurationMs: 719 }, { ...event('最後', 14719), dDurationMs: 281 },
     ]);
-    expect(estimateTranscriptDurationMs('日 本 한 가 나 ABC', 0, 25000)).toBe(1759);
-    expect(estimateTranscriptDurationMs('a'.repeat(200), 0)).toBe(6500);
-    expect(estimateTranscriptDurationMs('b', 0, 55)).toBe(100);
+    expect(estimateTranscriptDurationMs('日 本 한 가 나 ABC', 0, 25000)).toBe(1959);
+    expect(estimateTranscriptDurationMs('a'.repeat(200), 0)).toBeGreaterThan(13_000);
+    expect(estimateTranscriptDurationMs('b', 0, 55)).toBe(55);
   });
 
   it('reads segment-local watch endpoints and runs, and rejects conflicting nested owners', () => {
@@ -669,7 +672,7 @@ describe('v2.4.0 isolated dispatch and upgrades', () => {
     await window.fetch(panelUrl);
     await flush();
     tick(500);
-    expect(isolated.getCues()[0]).toMatchObject({ text: 'こんにちは', trans: '译:こんにちは', dDurationMs: 1559 });
+    expect(isolated.getCues()[0]).toMatchObject({ text: 'こんにちは', trans: '大家好', dDurationMs: 1559 });
     expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).not.toBeNull();
     tick(5000);
     await vi.advanceTimersByTimeAsync(110);
@@ -682,10 +685,10 @@ describe('v2.4.0 isolated dispatch and upgrades', () => {
     await flush();
     expect(snapshot()).toHaveLength(1);
     expect(snapshot()[0]?.sourceKind).toBe('timedtext');
-    expect(isolated.getCues()[0]).toMatchObject({ trans: '译:こんにちは', tStartMs: 400, dDurationMs: 3200 });
+    expect(isolated.getCues()[0]).toMatchObject({ trans: '大家好', tStartMs: 400, dDurationMs: 3200 });
     expect(translateBatch).toHaveBeenCalledTimes(calls);
     await window.fetch(panelUrl);
-    bridge({ type: 'caption-track-captured', videoId: A, trackUrl: panelUrl, provisional: true, events: [event('late')] });
+    bridge({ type: 'caption-track-captured', videoId: A, trackUrl: panelUrl, provisional: true, transcriptSchemaVersion: 2, events: [event('late')] });
     await flush();
     expect(snapshot()[0]?.sourceKind).toBe('timedtext');
     expect(button().title).toBe('Margin Bilingual Subtitles: On');
@@ -700,9 +703,9 @@ describe('v2.4.0 isolated dispatch and upgrades', () => {
     });
     await isolated.start();
     const capture = { type: 'caption-track-captured', videoId: A, events: [event('こんにちは')] };
-    bridge({ ...capture, trackUrl: panelUrl, sourceKind: 'modern-transcript' });
+    bridge({ ...capture, trackUrl: panelUrl, sourceKind: 'modern-transcript', transcriptSchemaVersion: 2 });
     await flush();
-    expect(isolated.getCues()[0]?.trans).toBe('译:こんにちは');
+    expect(isolated.getCues()[0]?.trans).toBe('大家好');
     const disabled = createDefaultMarginConfig();
     disabled.subtitles.youtubeAutoEnable = false;
     change(disabled);
@@ -750,5 +753,152 @@ describe('v2.4.0 isolated dispatch and upgrades', () => {
     tick(4010);
     await flush();
     expect(translateBatch).not.toHaveBeenCalled();
+  });
+});
+
+describe('v2.4.1 subtitle track and renderer isolation', () => {
+  const capture = (trackUrl: string, texts: string[], extra = {}) => bridge({
+    type: 'caption-track-captured', videoId: A, trackUrl, langCode: 'ja',
+    events: texts.map((text, i) => event(text, i * 4000)), ...extra,
+  });
+  const source = ['最高', '重慶到着'];
+  const native = base + '&tlang=zh-Hans';
+
+  it('hot-upgrades a v2.4.0 panel without F5 or surviving timedtext metadata, then reuses schema 2', async () => {
+    const paragraph = '今からホテルまでタクシーで移動します。明日は朝から一人で街を歩きます。その後は美味しいものを食べに行きたいです。';
+    const stale = { videoId: A, langCode: 'ja', trackUrl: panelUrl, provisional: true,
+      events: [{ ...event(paragraph), dDurationMs: 6500 }] };
+    const destroy = vi.fn();
+    Object.defineProperty(window, MAIN_CONTROLLER_KEY, { configurable: true,
+      value: { getCapturedTracksSnapshot: () => [stale], destroy } });
+    globals.ytInitialData = endpoint();
+    const fetcher = vi.fn(async (_url: RequestInfo | URL) => json({
+      languageCode: 'ja', contents: [marker(0, paragraph), marker(12, '次の場面')],
+    }));
+    window.fetch = fetcher as typeof window.fetch;
+    const translateBatch = translateMock();
+    isolated = createSubtitleIsolatedController({ loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {}, translateBatch });
+    await isolated.start();
+    bridge({ type: 'caption-track-captured', ...stale });
+    expect(isolated.getCues()).toHaveLength(0);
+    main = bootYoutubeMainEntry(window);
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(snapshot()).toHaveLength(0);
+    await flush();
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([panelUrl]);
+    const [fresh] = snapshot();
+    expect(fresh).toMatchObject({ transcriptSchemaVersion: 2, provisional: true });
+    expect(fresh.events).toHaveLength(4);
+    expect(isolated.getCues()).toHaveLength(4);
+    expect(isolated.getCues()[2].tStartMs).toBeGreaterThan(6500);
+    bridge({ type: 'caption-track-captured', ...stale, transcriptSchemaVersion: 1 });
+    expect(isolated.getCues()).toHaveLength(4);
+    expect(translateBatch.mock.calls.flatMap(([req]) => req.items.map(i => i.text))).not.toContain(paragraph);
+    main = bootYoutubeMainEntry(window);
+    await flush();
+    expect(snapshot()).toEqual([fresh]);
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('keeps native timedtext when an inherited legacy transcript is obsolete', async () => {
+    const track = { videoId: A, langCode: 'ja', trackUrl: base, events: [event('本物')] };
+    globals.ytInitialData = endpoint();
+    const fetcher = vi.fn();
+    window.fetch = fetcher;
+    main = createYoutubeMainController({ initialCapturedTracks: [
+      { ...track, trackUrl: panelUrl, sourceKind: 'legacy-transcript' }, track,
+    ] });
+    main.start();
+    request();
+    await flush();
+    expect(snapshot()).toEqual([track]);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('keeps tlang separate from panel timing, validates early and late native rows and ignores mismatched tracks', async () => {
+    const translateBatch = translateMock();
+    isolated = createSubtitleIsolatedController({ loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {}, translateBatch });
+    await isolated.start();
+    capture(native, ['最高！', '到了重庆']);
+    capture(panelUrl, source, { provisional: true, transcriptSchemaVersion: 2 });
+    await flush();
+    expect(translateBatch.mock.calls[0][0].fromLang).toBe('ja');
+    expect(isolated.getCues().map(c => c.trans)).toEqual(['下一幕', '下一幕']);
+    capture(base, source);
+    await flush();
+    expect(isolated.getCues().map(c => c.trans)).toEqual(['下一幕', '到了重庆']);
+    capture(native, ['最高です', '重慶に着いたよ']);
+    capture(native.replace('lang=ja', 'lang=en'), ['错误轨道', '错误轨道']);
+    capture(base + '&tlang=ja', ['混淆语种', '混淆语种']);
+    capture(native, ['错误时轴', '错误时轴'], { sourceKind: 'modern-transcript', transcriptSchemaVersion: 2 });
+    await flush();
+    expect(isolated.getCues().map(c => c.trans)).toEqual(['下一幕', '到了重庆']);
+    capture(native, ['太棒了', '重慶到着！']);
+    await flush();
+    expect(isolated.getCues().map(c => c.trans)).toEqual(['太棒了', '到了重庆']);
+    expect(translateBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('batches interpolated sentences and only carries matching translations onto a real track', async () => {
+    const translateBatch = translateMock();
+    isolated = createSubtitleIsolatedController({ loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {}, translateBatch });
+    await isolated.start();
+    const parts = ['今からホテルまでタクシーで移動します。', '明日は朝から一人で街を歩きます。', 'その後は美味しいものを食べに行きたいです。'];
+    const parsed = parseModernTranscriptPayload({ contents: [marker(0, parts.join('')), marker(12, '次の場面')] })!;
+    capture(panelUrl, [], { ...parsed, langCode: 'ja', originalPrimaryLang: 'ja' });
+    await flush();
+    expect(translateBatch.mock.calls[0][0].items.map(i => i.text)).toEqual([...parts, '次の場面']);
+    tick(11_900);
+    expect(isolated.getActiveCue().original).toBe(parts[2]);
+    capture(base.replace('lang=ja', 'lang=en'), ['Sticky source'], { langCode: 'en' });
+    expect(isolated.getCues()[0].text).toBe(parts[0]);
+    capture(base, [parts[0], '本当の二番目の文です。', parts[2]]);
+    await flush();
+    expect(translateBatch.mock.calls[1][0].items.map(i => i.text)).toEqual(['本当の二番目の文です。']);
+    expect(isolated.getCues().map(c => c.tStartMs)).toEqual([0, 4000, 8000]);
+  });
+
+  it('preserves a single overlay during target-only webpage translation, SPA rescans and a native caption gap', async () => {
+    const config = createDefaultMarginConfig();
+    config.webpage.displayMode = 'target-only';
+    const translateBatch = translateMock();
+    isolated = createSubtitleIsolatedController({ loadConfig: async () => config,
+      subscribeConfig: () => () => {}, translateBatch });
+    await isolated.start();
+    player.insertAdjacentHTML('beforeend', '<div class="ytp-caption-window-container"><span class="ytp-caption-segment">こんにちは</span></div><p>Player controls and captions</p>');
+    document.body.insertAdjacentHTML('beforeend', '<p>This description outside the player should be translated.</p>');
+    capture(panelUrl, ['こんにちは'], { provisional: true, transcriptSchemaVersion: 2 });
+    tick(500);
+    await flush();
+    const host = document.getElementById('margin-subtitle-overlay-host')!;
+    const root = host.shadowRoot!;
+    const transport = translateMock();
+    const renderer = new WebpageRenderer({ config, getUrl: () => window.location.href, transport });
+    try {
+      await renderer.translateWholePage();
+      renderer.rescanSubtree(root);
+      renderer.rescanSubtree(root.getElementById('margin-sub-original'));
+      renderer.rescanSubtree(player.querySelector('p'));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(transport.mock.calls.flatMap(([req]) => req.items.map(i => i.text)))
+        .toEqual(['This description outside the player should be translated.']);
+      expect(player.querySelectorAll('#margin-subtitle-overlay-host')).toHaveLength(1);
+      expect(player.querySelector('.margin-trans-root')).toBeNull();
+      expect(root.querySelector('.margin-trans-root')).toBeNull();
+      expect(root.getElementById('margin-sub-original')!.textContent).toBe('こんにちは');
+      expect(root.getElementById('margin-sub-translated')!.textContent).toBe('大家好');
+      expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).not.toBeNull();
+      tick(3600);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).not.toBeNull();
+      await vi.advanceTimersByTimeAsync(30);
+      expect(root.getElementById('margin-sub-wrap')!.hidden).toBe(true);
+      expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).toBeNull();
+    } finally {
+      renderer.destroy();
+    }
   });
 });

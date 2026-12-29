@@ -59,7 +59,7 @@ function createMockTranslateFn(prefix = '译:') {
       model: 'mock',
       items: req.items.map((it) => ({
         id: it.id,
-        trans: `${prefix}${it.text}`,
+        trans: it.text === '上海に来ました' ? '我到上海了' : `${prefix}${it.text}`,
       })),
       diagnostic: {} as never,
     }),
@@ -222,7 +222,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     await vi.waitFor(() => {
       expect(isolatedCtrl.getCues()[0]).toMatchObject({
         text: '上海に来ました',
-        trans: '中:上海に来ました',
+        trans: '我到上海了',
       });
     });
 

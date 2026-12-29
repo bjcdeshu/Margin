@@ -61,6 +61,7 @@ import {
   extractYoutubeVideoId,
   extractPrimaryYoutubeLang,
   isProvisionalYoutubeTrack,
+  isStaleYoutubeTranscript,
   normalizeActiveCueState,
   normalizeBgOpacityOverride,
   normalizeSubtitleStylePreset,
@@ -162,6 +163,9 @@ function areYoutubeBaseTrackMetasCompatible(
   sourceMeta: YoutubeBaseTrackMeta,
   tlangMeta: YoutubeBaseTrackMeta,
 ): boolean {
+  const sourceLang = extractPrimaryYoutubeLang(sourceMeta.lang || sourceMeta.vssId);
+  const baseLang = extractPrimaryYoutubeLang(tlangMeta.lang || tlangMeta.vssId);
+  if (!sourceLang || sourceLang !== baseLang) return false;
   if (sourceMeta.vssId && tlangMeta.vssId && sourceMeta.vssId !== tlangMeta.vssId) {
     return false;
   }
@@ -247,6 +251,7 @@ export function createSubtitleIsolatedController(
   let currentVideoKey = '';
   let activeSourceTrackFingerprint = '';
   let activeSourceTrackUrl = '';
+  let activeSourceLang = '';
   let activeSourceIsProvisional = false;
   let activeTranscriptOriginal = '';
   let currentPlayheadMs = 0;
@@ -482,7 +487,7 @@ export function createSubtitleIsolatedController(
     const style = doc.createElement('style');
     style.id = NATIVE_YT_HIDE_STYLE_ID;
     style.textContent = `
-      .html5-video-player .ytp-caption-window-container {
+      :is(#movie_player, .html5-video-player) :is(.ytp-caption-window-container, .caption-window, .ytp-caption-segment) {
         opacity: 0 !important;
         pointer-events: none !important;
       }
@@ -927,6 +932,7 @@ export function createSubtitleIsolatedController(
       host = doc.createElement('div');
       host.id = SUBTITLE_OVERLAY_HOST_ID;
       host.setAttribute(`${BRAND.domAttrPrefix}-injected`, 'subtitle-overlay');
+      host.setAttribute('data-margin-host', 'subtitle-overlay');
       const shadow = host.attachShadow({ mode: 'open' });
 
       const style = doc.createElement('style');
@@ -934,6 +940,7 @@ export function createSubtitleIsolatedController(
 
       const wrapper = doc.createElement('div');
       wrapper.id = 'margin-sub-wrap';
+      wrapper.setAttribute('data-margin-host', 'subtitle-overlay');
       wrapper.dataset.surface = isYoutube ? 'youtube' : 'html5';
       wrapper.dataset.mode = config.subtitles.displayMode;
       wrapper.dataset.position = config.subtitles.position;
@@ -1299,7 +1306,8 @@ export function createSubtitleIsolatedController(
     sourceTrackUrl: string,
     sourceCues: readonly SubtitleCue[],
   ): { applied: boolean; cues: SubtitleCue[] } {
-    if (!pendingTlangCaptures || pendingTlangCaptures.videoId !== videoId) {
+    // A native track belongs to timedtext, never to interpolated panel rows.
+    if (activeSourceIsProvisional || !pendingTlangCaptures || pendingTlangCaptures.videoId !== videoId) {
       return { applied: false, cues: sourceCues as SubtitleCue[] };
     }
     const normalizedTarget = normalizeSubtitleTargetLang(
@@ -1321,7 +1329,7 @@ export function createSubtitleIsolatedController(
       if (entry.tlang !== normalizedTarget) {
         continue;
       }
-      const merged = mergeAlignedSubtitleTrack(resultCues, entry.cues);
+      const merged = mergeAlignedSubtitleTrack(resultCues, entry.cues, { targetLang: normalizedTarget });
       if (merged.applied) {
         resultCues = merged.cues;
         anyApplied = true;
@@ -1339,7 +1347,8 @@ export function createSubtitleIsolatedController(
       stashCapturedTrackForVideo(capture);
       return;
     }
-    const normalized = normalizeYoutubeEvents(events);
+    const provisional = isProvisionalYoutubeTrack(capture);
+    const normalized = normalizeYoutubeEvents(events, { transcript: provisional });
     if (normalized.length === 0) return;
 
     const tlang = isTranslatedYoutubeTrackUrl(trackUrl);
@@ -1349,19 +1358,20 @@ export function createSubtitleIsolatedController(
     // If the matching source track has not been loaded into `scheduler` yet, stash `tlang` for this video
     // so it is immediately merged once that source track arrives instead of falling back to paid LLM calls.
     if (tlang) {
+      if (provisional) return;
       const normalizedTlang = normalizeSubtitleTargetLang(tlang);
       if (!normalizedTlang) return;
       const normalizedTarget = normalizeSubtitleTargetLang(
         config.targetLang || 'zh-CN',
       );
-      if (currentVideoKey === videoId && existingCues.length > 0) {
+      if (!activeSourceIsProvisional && currentVideoKey === videoId && existingCues.length > 0) {
         const activeMeta = extractYoutubeBaseTrackMeta(activeSourceTrackUrl);
         const tlangMeta = extractYoutubeBaseTrackMeta(trackUrl);
         if (areYoutubeBaseTrackMetasCompatible(activeMeta, tlangMeta)) {
           if (normalizedTarget && normalizedTlang === normalizedTarget) {
-            const merged = mergeAlignedSubtitleTrack(existingCues, normalized);
+            const merged = mergeAlignedSubtitleTrack(existingCues, normalized, { targetLang: normalizedTarget });
             if (merged.applied) {
-              scheduler.loadCues(videoId, merged.cues, currentPlayheadMs);
+              scheduler.loadCues(videoId, merged.cues, currentPlayheadMs, activeSourceLang);
               refreshActiveCueFromPlayhead();
             }
           }
@@ -1386,13 +1396,15 @@ export function createSubtitleIsolatedController(
       return;
     }
 
-    const provisional = isProvisionalYoutubeTrack(capture);
     const sameVideo = currentVideoKey === videoId && existingCues.length > 0;
+    const sourceLang = capturePrimaryLanguage(capture);
     if (sameVideo && provisional && !activeSourceIsProvisional) return;
     if (sameVideo && activeSourceIsProvisional && !provisional) {
       if (conflictsWithTranscript(activeTranscriptOriginal, capture)) return;
       // configure() strips translations on a target change, including on re-enable.
-      carryTranscriptTranslations(existingCues, normalized);
+      if (!sourceLang || !activeSourceLang || sourceLang === activeSourceLang) {
+        carryTranscriptTranslations(existingCues, normalized);
+      }
     }
     const nextFingerprint = buildSourceTrackFingerprint(
       videoId,
@@ -1408,7 +1420,7 @@ export function createSubtitleIsolatedController(
     ) {
       const consumed = consumePendingTlangForCues(videoId, trackUrl, existingCues);
       if (consumed.applied) {
-        scheduler.loadCues(videoId, consumed.cues, currentPlayheadMs);
+        scheduler.loadCues(videoId, consumed.cues, currentPlayheadMs, activeSourceLang);
       } else {
         scheduler.updatePlayhead(currentPlayheadMs);
       }
@@ -1428,8 +1440,9 @@ export function createSubtitleIsolatedController(
     activeTranscriptOriginal = transcriptOriginalLanguage(capture);
     activeSourceTrackFingerprint = nextFingerprint;
     activeSourceTrackUrl = trackUrl;
+    activeSourceLang = sourceLang;
     const hydrated = consumePendingTlangForCues(videoId, trackUrl, normalized);
-    scheduler.loadCues(videoId, hydrated.cues, currentPlayheadMs);
+    scheduler.loadCues(videoId, hydrated.cues, currentPlayheadMs, activeSourceLang);
     refreshActiveCueFromPlayhead();
   }
 
@@ -1585,6 +1598,7 @@ export function createSubtitleIsolatedController(
     }
 
     if (msg.type === 'caption-track-captured' && Array.isArray(msg.events)) {
+      if (isStaleYoutubeTranscript(msg)) return;
       const activePageVideoId = resolveActiveYoutubePageVideoId();
       const trackUrlVideoId = extractYoutubeVideoId(msg.trackUrl ?? '');
       const videoId = trackUrlVideoId || msg.videoId || activePageVideoId;
@@ -1594,6 +1608,7 @@ export function createSubtitleIsolatedController(
       const capture: StashedCaptionCapture = {
         videoId, langCode: msg.langCode ?? 'auto', trackUrl: msg.trackUrl ?? '',
         events: msg.events, provisional: msg.provisional, sourceKind: msg.sourceKind,
+        transcriptSchemaVersion: msg.transcriptSchemaVersion,
         timingMode: msg.timingMode, originalPrimaryLang: msg.originalPrimaryLang,
         manualSelection: msg.manualSelection,
       };
@@ -1886,6 +1901,7 @@ export function createSubtitleIsolatedController(
     const videoIdentity = getHtml5VideoIdentity(video);
     const trackIdentity = buildHtml5TrackIdentity(video, picked);
     const matchedTrackEl = findMatchedHtml5TrackElement(video, picked);
+    const sourceLang = extractPrimaryYoutubeLang(picked.language) || extractPrimaryYoutubeLang(matchedTrackEl?.srclang);
     const trackSrcTag = matchedTrackEl?.src || '';
     const key = trackSrcTag
       ? `html5:${videoIdentity}::${trackIdentity}::${trackSrcTag}`
@@ -1934,7 +1950,7 @@ export function createSubtitleIsolatedController(
         lastSentPlayheadMs = currentPlayheadMs;
         syncSchedulerConfig();
         const normalized = mergeHtml5Cues([], extracted, videoTranslationMemo).cues;
-        scheduler.loadCues(key, normalized, currentPlayheadMs);
+        scheduler.loadCues(key, normalized, currentPlayheadMs, sourceLang);
         updateHtml5DispatchGate(video);
         refreshActiveCueFromPlayhead();
         return;
@@ -1959,7 +1975,7 @@ export function createSubtitleIsolatedController(
         currentPlayheadMs = Math.max(0, Math.round((video.currentTime || 0) * 1000));
         lastSentPlayheadMs = currentPlayheadMs;
         syncSchedulerConfig();
-        scheduler.loadCues(key, merged.cues, currentPlayheadMs);
+        scheduler.loadCues(key, merged.cues, currentPlayheadMs, sourceLang);
         updateHtml5DispatchGate(video);
         refreshActiveCueFromPlayhead();
       } else if (merged.durationUpdates.length > 0) {
@@ -2006,7 +2022,7 @@ export function createSubtitleIsolatedController(
       currentVideoKey = vttKey;
       currentPlayheadMs = Math.max(0, Math.round((video.currentTime || 0) * 1000));
       syncSchedulerConfig();
-      scheduler.loadCues(vttKey, normalized, currentPlayheadMs);
+      scheduler.loadCues(vttKey, normalized, currentPlayheadMs, sourceLang);
       updateHtml5DispatchGate(video);
       refreshActiveCueFromPlayhead();
     } catch {

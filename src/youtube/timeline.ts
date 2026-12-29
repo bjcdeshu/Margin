@@ -1,5 +1,5 @@
 import type { SubtitleCue, YoutubeRawJson3Event } from '@shared/types';
-import { decodeSubtitleEntities, sanitizeSubtitleMarkup } from './shared';
+import { decodeSubtitleEntities, isUsableSubtitleTranslation, sanitizeSubtitleMarkup } from './shared';
 
 export { decodeSubtitleEntities, sanitizeSubtitleMarkup };
 
@@ -27,6 +27,7 @@ export interface TextTrackCueLike {
 export interface AlignedTrackMergeOptions {
   maxDeltaMs?: number;
   minMatchRatio?: number;
+  targetLang?: string;
 }
 
 export interface AlignedTrackMergeResult {
@@ -66,7 +67,9 @@ function cleanCueLineText(text: string): string {
  * 5) Trim overlapping `dDurationMs > distanceToNext`.
  * 6) Clamp `dDurationMs` to `[100ms, 30000ms]`.
  */
-export function normalizeYoutubeEvents(input: YoutubeJson3Input): SubtitleCue[] {
+export function normalizeYoutubeEvents(
+  input: YoutubeJson3Input, options: { transcript?: boolean } = {},
+): SubtitleCue[] {
   let rawEvents: readonly YoutubeRawJson3Event[] = [];
   if (Array.isArray(input)) {
     rawEvents = input;
@@ -181,10 +184,11 @@ export function normalizeYoutubeEvents(input: YoutubeJson3Input): SubtitleCue[] 
   }
 
   // Steps 4, 5, 6: Infer missing/0 duration, trim overlaps, clamp to [100ms, 30000ms]
-  return finalizeCueDurations(deduplicated);
+  // A bounded transcript can end less than 100ms before the video or next row.
+  return finalizeCueDurations(deduplicated, options.transcript ? 1 : MIN_CUE_DURATION_MS);
 }
 
-function finalizeCueDurations(cues: readonly SubtitleCue[]): SubtitleCue[] {
+function finalizeCueDurations(cues: readonly SubtitleCue[], minimum = MIN_CUE_DURATION_MS): SubtitleCue[] {
   return cues.map((cue, index) => {
     let nextIndex = index + 1;
     while (nextIndex < cues.length && cues[nextIndex].tStartMs <= cue.tStartMs) {
@@ -205,7 +209,7 @@ function finalizeCueDurations(cues: readonly SubtitleCue[]): SubtitleCue[] {
       duration = distanceToNext;
     }
     duration = Math.max(
-      MIN_CUE_DURATION_MS,
+      minimum,
       Math.min(duration, MAX_CUE_DURATION_MS),
     );
 
@@ -282,7 +286,14 @@ export function mergeAlignedSubtitleTrack(
   const matchedCount = aligned.filter(Boolean).length;
   const matchRatio = matchedCount / sourceEvents.length;
 
-  if (matchRatio < minMatchRatio) {
+  // Validate after matching so an untranslated row cannot shift its neighbors
+  // or replace a good translation already attached to this timestamp.
+  if (options.targetLang) {
+    for (let i = 0; i < aligned.length; i++) {
+      if (!isUsableSubtitleTranslation(sourceEvents[i].text, aligned[i], options.targetLang)) aligned[i] = '';
+    }
+  }
+  if (matchRatio < minMatchRatio || !aligned.some(Boolean)) {
     return {
       applied: false,
       matchRatio,

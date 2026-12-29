@@ -441,6 +441,7 @@ export interface YoutubeCaptionTrackRecord {
   events: YoutubeRawJson3Event[];
   sourceKind?: 'timedtext' | 'modern-transcript' | 'legacy-transcript';
   provisional?: boolean;
+  transcriptSchemaVersion?: number;
   timingMode?: 'explicit' | 'estimated';
   originalPrimaryLang?: string;
   manualSelection?: boolean;

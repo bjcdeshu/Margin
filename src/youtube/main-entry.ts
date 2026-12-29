@@ -14,6 +14,7 @@ import {
   extractYoutubeVideoId,
   isTimedTextUrl,
   isProvisionalYoutubeTrack,
+  isStaleYoutubeTranscript,
   PIP_BUTTON_ID,
   readLocalYoutubeCaptionTheme,
   SUBTITLE_TOGGLE_BUTTON_ID,
@@ -861,6 +862,12 @@ export function createYoutubeMainController(
     const initialActiveVid = extractYoutubeVideoId(win.location?.href ?? '');
     for (const rec of options.initialCapturedTracks) {
       if (!rec || !rec.trackUrl || !rec.videoId || !Array.isArray(rec.events)) {
+        continue;
+      }
+      // Old panel rows have already lost their speech spans. Recover from
+      // the panel on activation, even if timedtext metadata has disappeared.
+      if (isStaleYoutubeTranscript(rec)) {
+        ledgerFor(rec.videoId).needsTranscript = true;
         continue;
       }
       const cloned: CapturedTrackRecord = {
@@ -1977,7 +1984,10 @@ export function createYoutubeMainController(
             if (final.origin !== target.origin || final.pathname !== target.pathname) return;
           }
           const parse = target.pathname === PANEL_PATH ? parseModernTranscriptPayload : parseLegacyTranscriptPayload;
-          const parsed = parse(JSON.parse(raw), { expectedVideoId: owner });
+          const parsed = parse(JSON.parse(raw), {
+            expectedVideoId: owner,
+            videoDurationMs: owner && owner === resolveActiveYoutubeVideoId() ? videoDurationMs() : undefined,
+          });
           if (parsed?.videoId) acceptTranscript(parsed);
         };
       }
