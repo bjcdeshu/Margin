@@ -288,6 +288,9 @@ export function ProvidersTab({
       remaining.find((rid) => draft.providers[rid]?.enabled) ?? remaining[0];
     onMutate((d) => {
       delete d.providers[id];
+      for (const other of Object.values(d.providers)) {
+        if (other.fallbackProviderId === id) delete other.fallbackProviderId;
+      }
       d.providerOrder = remaining;
       if (d.routing.webpage === id) {
         d.routing.webpage = fallbackId;
@@ -370,18 +373,12 @@ export function ProvidersTab({
           ? 'Omit Temp'
           : 'Omit温度'
         : `Temp ${provider.temperaturePolicy.value}`;
-    const thinkLabel =
-      provider.thinkingPolicy.mode === 'provider-default'
-        ? lang === 'en'
-          ? 'Default Thinking'
-          : '默认思考'
-        : provider.thinkingPolicy.mode === 'disabled'
-          ? lang === 'en'
-            ? 'No Thinking'
-            : '关闭思考'
-          : lang === 'en'
-            ? 'Thinking On'
-            : '开启思考';
+    const thinkLabel = {
+      'provider-default': lang === 'en' ? 'Default Thinking' : '默认思考',
+      disabled: lang === 'en' ? 'No Thinking' : '关闭思考',
+      low: lang === 'en' ? 'Low effort' : '低强度推理',
+      enabled: lang === 'en' ? 'Thinking On' : '开启思考',
+    }[provider.thinkingPolicy.mode];
     const streamLabel =
       provider.stream === 'off'
         ? 'SSE Off'
@@ -642,6 +639,31 @@ export function ProvidersTab({
                 </FieldRow>
 
                 <FieldRow
+                  label={en ? 'Backup provider' : '备用渠道'}
+                  hint={en ? 'During cooldown or outages, send translations to this provider.' : '主渠道冷却或故障时，自动将翻译请求发给此渠道。'}
+                >
+                  <select
+                    class="mp-select"
+                    aria-label={en ? 'Backup provider' : '备用渠道'}
+                    value={provider.fallbackProviderId ?? ''}
+                    onChange={(e) => {
+                      const id = e.currentTarget.value;
+                      updateProvider((p) => {
+                        if (id) p.fallbackProviderId = id;
+                        else delete p.fallbackProviderId;
+                      });
+                    }}
+                  >
+                    <option value="">{en ? 'None' : '不使用'}</option>
+                    {orderedIds.filter(id => id !== activeId).map(id => (
+                      <option key={id} value={id} disabled={!draft.providers[id].enabled}>
+                        {draft.providers[id].name}
+                      </option>
+                    ))}
+                  </select>
+                </FieldRow>
+
+                <FieldRow
                   label={en ? 'Wire Protocol' : '通信协议 (Wire Protocol)'}
                   hint={
                     en
@@ -658,6 +680,9 @@ export function ProvidersTab({
                       updateProvider((p) => {
                         p.baseUrl = adaptBaseUrlForProtocolSwitch(p.baseUrl, nextProto);
                         p.protocol = nextProto;
+                        if (nextProto !== 'openai-chat' && p.thinkingPolicy.mode === 'low') {
+                          p.thinkingPolicy = { mode: 'provider-default' };
+                        }
                         if (nextProto === 'deeplx' || nextProto === 'google-web') {
                           p.stream = 'off';
                           delete p.assistantId;
@@ -1126,7 +1151,9 @@ export function ProvidersTab({
                     <FieldRow
                       label={en ? 'Thinking / Reasoning Policy' : '深度思考策略 (ThinkingPolicy)'}
                       hint={
-                        en
+                        provider.protocol === 'openai-chat'
+                          ? (en ? 'Low sends reasoning_effort=low. Unsupported gateways retry without it.' : '低强度推理发送 reasoning_effort=low，渠道不支持时自动移除并重试。')
+                          : en
                           ? 'Controls thinking budget or disables reasoning when fast low-latency translation is preferred'
                           : '控制推理预算或关闭思考链以降低首屏译文延迟'
                       }
@@ -1136,6 +1163,8 @@ export function ProvidersTab({
                           ariaLabel={en ? 'Thinking Policy' : '深度思考策略'}
                           options={[
                             { value: 'provider-default', label: en ? 'Default' : '默认' },
+                            ...(provider.protocol === 'openai-chat'
+                              ? [{ value: 'low' as const, label: en ? 'Low' : '低强度推理 (low)' }] : []),
                             { value: 'disabled', label: en ? 'Disabled' : '关闭' },
                             { value: 'enabled', label: en ? 'Enabled' : '开启' },
                           ]}

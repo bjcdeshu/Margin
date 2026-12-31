@@ -24,7 +24,7 @@ const EXPLICIT_OTHER_UNSUPPORTED_PARAM_RE =
   /"param"\s*:\s*"(?:reasoning_effort|reasoningEffort|thinking|enable_thinking|thinking_budget)"|(?:unsupported|unknown|unrecognized)[_\s-]?parameter['":\s]+(?:reasoning_effort|reasoningEffort|thinking|enable_thinking|thinking_budget)\b/i;
 
 const UNSUPPORTED_REASONING_EFFORT_ERROR_RE =
-  /\breasoning[_\s-]?effort\b|\breasoningEffort\b/i;
+  /(?:\b|_)reasoning[_\s-]?effort\b|不支持(?:的)?推理强度/i;
 
 export function isStrictTemperatureModel(model: string): boolean {
   const m = String(model ?? '').trim();

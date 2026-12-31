@@ -8,6 +8,17 @@ import {
 import type { UrlPatternConfig } from '@shared/types';
 
 describe('url-match glob & site rule hardening (#127 #15)', () => {
+  it('matches the actual host and port behind userinfo, ignoring host-like usernames', () => {
+    for (const url of ['https://user@example.com/page', 'https://evil.com:p%40ss@example.com/page']) {
+      expect(matchesUrlGlob(url, '<all_urls>')).toBe(true);
+      expect(matchesUrlGlob(url, '*://example.com/*')).toBe(true);
+      expect(matchesUrlGlob(url, '*://evil.com/*')).toBe(false);
+    }
+    expect(matchesUrlGlob('https://user@example.com:8443/page', '*://example.com:8443/*')).toBe(true);
+    expect(matchesUrlGlob('https://user@example.com:8443/page', '*://example.com:9000/*')).toBe(false);
+    expect(matchesUrlGlob('https://example.com@evil.com/page', '*://example.com/*')).toBe(false);
+  });
+
   it('supports schemeless host/path/* patterns without misinterpreting slashes as subdomains', () => {
     expect(
       matchesUrlGlob('https://github.com/openai/codex', 'github.com/openai/*'),

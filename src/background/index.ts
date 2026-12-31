@@ -1,3 +1,4 @@
+import { sanitizeErrorText } from '@core/diagnostics';
 import { BRAND } from '@shared/brand';
 import { isYoutubeTabUrl } from '@shared/messaging';
 import { getMarginConfig } from '@shared/storage';
@@ -212,10 +213,7 @@ export function initializeBackgroundServiceWorker(): void {
           sendResponse(response);
         })
         .catch((err: unknown) => {
-          const fallbackMsg =
-            err instanceof Error
-              ? err.message
-              : 'Unhandled background RPC error.';
+          const fallbackMsg = sanitizeErrorText(err) || 'Unhandled background RPC error.';
           sendResponse({
             ok: false,
             error: fallbackMsg,

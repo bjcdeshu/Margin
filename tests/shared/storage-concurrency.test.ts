@@ -4,6 +4,7 @@ import { createDefaultMarginConfig } from '@shared/constants';
 import {
   appendDiagnosticSnapshot,
   getCapabilityCache,
+  getModelCapability,
   getDiagnosticsLog,
   getMarginConfig,
   recordModelCapability,
@@ -51,6 +52,28 @@ describe('Per-Key Storage Mutex Serialization & Quota Resilience (#127 #9)', () 
 
   afterEach(() => {
     globalThis.chrome = originalChrome;
+  });
+
+  it('retires local capability overlays only after equally fresh or newer storage updates', async () => {
+    let changed!: (changes: object, area: string) => void;
+    globalThis.chrome = {
+      storage: {
+        onChanged: { addListener: (fn: typeof changed) => { changed = fn; } },
+        local: { get: async () => ({}), set: async () => {} },
+      },
+    } as unknown as typeof chrome;
+    await getCapabilityCache();
+    const now = Date.now();
+    const local = { updatedAt: now, supportsReasoningEffort: false };
+    for (const key of ['older', 'equal', 'newer']) await recordModelCapability(key, local);
+    const persisted = {
+      older: { updatedAt: now - 1, supportsReasoningEffort: true },
+      equal: { updatedAt: now, supportsTemperature: true },
+      newer: { updatedAt: now + 1, supportsReasoningEffort: true },
+    };
+    changed({ [BRAND.storageKeyCapabilityCache]: { newValue: persisted } }, 'local');
+    expect(await getModelCapability('newer')).toEqual(persisted.newer);
+    expect(await getCapabilityCache()).toEqual({ ...persisted, older: local });
   });
 
   it('serializes concurrent updateMarginConfig, appendDiagnosticSnapshot, recordModelCapability, and legacy backfill writes without lost updates', async () => {

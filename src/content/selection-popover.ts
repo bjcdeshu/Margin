@@ -538,7 +538,7 @@ function defaultSelectionTransport(
   ) {
     return streamBatchTranslation(payload, callbacks, signal);
   }
-  return requestBatchTranslation(payload);
+  return requestBatchTranslation(payload, signal);
 }
 
 function isNodeInsideAnchor(node: Node | null): boolean {

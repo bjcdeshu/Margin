@@ -1,3 +1,4 @@
+import { trustedClick, deliverFixture } from './bridge-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BRAND } from '@shared/brand';
 import { createDefaultMarginConfig } from '@shared/constants';
@@ -54,7 +55,7 @@ const legacy = { actions: [{ transcriptSegmentRenderer: {
 const event = (utf8: string, tStartMs = 0) => ({ tStartMs, dDurationMs: 3200, segs: [{ utf8 }] });
 const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200 });
 function bridge(data: object, source: string = BRAND.ytBridgeSourceMain) {
-  window.dispatchEvent(new MessageEvent('message', { data: { source, ...data } }));
+  deliverFixture({ source, ...data });
 }
 function request() {
   bridge({ type: 'request-active-captions' }, BRAND.ytBridgeSourceIsolated);
@@ -96,7 +97,7 @@ beforeEach(() => {
   // happy-dom's native postMessage uses an unmocked task queue. Keep bridge
   // delivery asynchronous, but on the same virtual clock as playback and aborts.
   vi.spyOn(window, 'postMessage').mockImplementation((data) => {
-    setTimeout(() => window.dispatchEvent(new MessageEvent('message', { data })), 0);
+    setTimeout(() => deliverFixture(data), 0);
   });
 });
 afterEach(() => {
@@ -209,7 +210,7 @@ describe('v2.4.0 round 2: late hydration, ownership and bounded retries', () => 
     globals.ytInitialData = endpoint();
     if (trigger === 'refresh') main!.refresh();
     else if (trigger === 'request') request();
-    else if (trigger === 'toggle') { button().click(); button().click(); }
+    else if (trigger === 'toggle') { trustedClick(button()); trustedClick(button()); }
     else window.dispatchEvent(new Event(trigger));
     await flush();
     expect(snapshot()[0]?.sourceKind).toBe('modern-transcript');
@@ -231,9 +232,9 @@ describe('v2.4.0 round 2: late hydration, ownership and bounded retries', () => 
     });
     request();
     await flush();
-    button().click();
+    trustedClick(button());
     expect(spy.mock.calls[1][1]?.signal?.aborted).toBe(true);
-    button().click();
+    trustedClick(button());
     request();
     await flush();
     finish({ contents: [marker(0, 'old body')] });
@@ -249,8 +250,8 @@ describe('v2.4.0 round 2: late hydration, ownership and bounded retries', () => 
       ? new Response('', { status: 503 }) : new Promise<Response>(() => {}));
     request();
     await vi.advanceTimersByTimeAsync(6100);
-    button().click();
-    button().click();
+    trustedClick(button());
+    trustedClick(button());
     request();
     await vi.advanceTimersByTimeAsync(2000);
     expect(spy.mock.calls.map(([url]) => url)).toEqual([signed, panelUrl]);
@@ -598,7 +599,7 @@ describe('v2.4.0 timedtext de-amplification and recovery', () => {
     const signal = spy.mock.calls[1][1]!.signal!;
     expect(signal.aborted).toBe(false);
     if (reason === 'navigation') navigate(B);
-    if (reason === 'disable') button().click();
+    if (reason === 'disable') trustedClick(button());
     if (reason === 'destroy') main!.destroy();
     if (reason === 'timeout') await vi.advanceTimersByTimeAsync(6000);
     expect(signal.aborted).toBe(true);
@@ -746,7 +747,10 @@ describe('v2.4.0 isolated dispatch and upgrades', () => {
     await flush();
     expect(translateBatch).not.toHaveBeenCalled();
     change(createDefaultMarginConfig());
-    bridge({ type: 'subtitle-toggle-request', enabled: false });
+    const toggle = document.createElement('button');
+    toggle.id = SUBTITLE_TOGGLE_BUTTON_ID;
+    player.querySelector('.ytp-right-controls')!.appendChild(toggle);
+    trustedClick(toggle);
     translateBatch.mockClear();
     bridge(partial);
     bridge(source);

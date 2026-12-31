@@ -560,6 +560,23 @@ describe('importLegacyConfig — edge cases & alternate legacy schemas', () => {
 });
 
 describe('exportMarginConfig & Margin v2 round-trip', () => {
+  it('removes both mgp credential forms and fragments only from safe exports', () => {
+    const cfg = createDefaultMarginConfig();
+    const p = cfg.providers['google-free'];
+    p.baseUrl = 'https://host.test/mgp_PRIVATE/v1?region=us&ref=mgp-PRIVATE#access_token=PRIVATE';
+    p.endpoints = [
+      'https://host.test/mgp%2DPRIVATE/translate?value=mgp%5FPRIVATE#PRIVATE',
+      'https://bad host/mgp_PRIVATE#access_token=PRIVATE',
+    ];
+    p.extraHeaders = { 'X-A': 'mgp_PRIVATE', 'X-B': 'prefix mgp-PRIVATE', 'X-C': 'safe' };
+    const safe = exportMarginConfig(cfg);
+    expect(safe).not.toContain('PRIVATE');
+    const provider = JSON.parse(safe).providers['google-free'];
+    expect(provider.extraHeaders).toEqual({ 'X-C': 'safe' });
+    expect(provider.baseUrl).toBe('https://host.test/<REDACTED>/v1?region=us&ref=<REDACTED>');
+    expect(JSON.parse(exportMarginConfig(cfg, { includeSecrets: true })).providers['google-free']).toEqual(p);
+  });
+
   it('redacts apiKeys, auth headers, and private DeepLX URL path tokens by default without mutating source config', () => {
     const { config } = importLegacyConfig(buildSanitizedUserLegacyConfigReplica());
     config.providers['openai-bytb6BIB'].extraHeaders = {

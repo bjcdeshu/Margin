@@ -1,3 +1,4 @@
+import { trustedClick, postFixture } from './bridge-fixture';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -324,7 +325,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
       currentTimeMs: 500,
       paused: false,
     };
-    window.postMessage(tickMsg, '*');
+    postFixture(tickMsg, '*');
 
     await new Promise((r) => setTimeout(r, 50));
 
@@ -346,7 +347,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
 
     // Clicking subtitle toggle button turns bilingual overlay off & clears active cue
     const toggleBtn = document.getElementById(SUBTITLE_TOGGLE_BUTTON_ID) as HTMLButtonElement;
-    toggleBtn.click();
+    trustedClick(toggleBtn);
     await new Promise((r) => setTimeout(r, 30));
     expect(document.getElementById(SUBTITLE_OVERLAY_HOST_ID)).toBeNull();
     expect(toggleBtn.getAttribute('aria-pressed')).toBe('false');
@@ -679,7 +680,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
     await window.fetch(
       'https://www.youtube.com/api/timedtext?v=replaySafe01&lang=en&fmt=json3',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -717,9 +718,9 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
 
     // 2. Toggle player subtitle button OFF then ON -> preserves translated cue without duplicate LLM calls!
     const toggleBtn = document.getElementById(SUBTITLE_TOGGLE_BUTTON_ID) as HTMLButtonElement;
-    toggleBtn.click(); // OFF
+    trustedClick(toggleBtn); // OFF
     await new Promise((r) => setTimeout(r, 25));
-    toggleBtn.click(); // ON
+    trustedClick(toggleBtn); // ON
     await new Promise((r) => setTimeout(r, 40));
 
     expect(translateSpy).toHaveBeenCalledTimes(1);
@@ -889,7 +890,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
     await window.fetch(
       'https://www.youtube.com/api/timedtext?v=hybridSync01&lang=en&fmt=json3',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -1097,7 +1098,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
     await window.fetch(
       'https://www.youtube.com/api/timedtext?v=jaCjkFix01&lang=ja&fmt=json3',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -1340,7 +1341,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
     await window.fetch(
       'https://www.youtube.com/api/timedtext?v=vidB&lang=en&kind=asr&vss_id=a.en&fmt=json3',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -1366,7 +1367,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
       ),
     );
     await pendingVidA;
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -1568,7 +1569,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
       capturedMessages.length = 0;
 
       // Trigger `subtitle-config-update` from ISOLATED world -> must replay ONLY the active EN base track!
-      window.postMessage(
+      postFixture(
         {
           source: BRAND.ytBridgeSourceIsolated,
           type: 'subtitle-config-update',

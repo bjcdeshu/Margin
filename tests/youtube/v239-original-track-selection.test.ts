@@ -1,3 +1,4 @@
+import { trustedClick, postFixture } from './bridge-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BRAND } from '@shared/brand';
 import { createDefaultMarginConfig } from '@shared/constants';
@@ -682,8 +683,8 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     expect(subBtn).not.toBeNull();
     // Simulate elapsed cooldown by toggling after a mock Date.now shift
     const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5_000);
-    subBtn.click(); // OFF
-    subBtn.click(); // ON -> retries new pot= URL without re-fetching old failed unsigned URL!
+    trustedClick(subBtn); // OFF
+    trustedClick(subBtn); // ON -> retries new pot= URL without re-fetching old failed unsigned URL!
     await vi.waitFor(() => {
       expect(isoRetry.getCues()[0]?.text).toBe('Recovered after retry');
     });
@@ -731,7 +732,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     });
     await isolated.start();
 
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -742,7 +743,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -810,7 +811,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     });
     await isolated.start();
 
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -824,7 +825,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -840,7 +841,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     });
 
     // Seek while paused directly into cue 2 (untranslated) -> must cancel clearTimer and unsuppress native captions
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -856,7 +857,7 @@ describe('v2.3.9 YouTube Smart Original-Audio Track Selection, POT Reuse & Recov
     expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).toBeNull();
 
     // Seek into a timeline gap (20s, where Margin has no cue) in target-only mode -> native captions stay visible!
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',

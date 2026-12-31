@@ -50,6 +50,7 @@ export type TemperaturePolicy =
   | { mode: 'custom'; value: number; forceOnReasoning?: boolean };
 
 export type ThinkingPolicy =
+  | { mode: 'low' }
   | { mode: 'provider-default' }
   | { mode: 'disabled' }
   | { mode: 'enabled'; budgetTokens?: number };
@@ -77,6 +78,7 @@ export interface ResolvedTemperature {
 }
 
 export interface ProviderConfig {
+  fallbackProviderId?: string;
   id: string;
   name: string;
   preset: ProviderPreset;
@@ -263,6 +265,7 @@ export interface BatchItemOutput {
 export type DiagnosticKind =
   | 'ok'
   | 'auth-error'
+  | 'queue-expired'
   | 'rate-limit'
   | 'unsupported-param-recovered'
   | 'bad-request'
@@ -296,6 +299,10 @@ export interface DiagnosticSnapshot {
   retryable: boolean;
   attempts: number;
   latencyMs: number;
+  queueWaitMs?: number;
+  upstreamMs?: number;
+  firstDeltaMs?: number;
+  itemCount?: number;
   sanitizedError?: string;
 }
 
@@ -310,6 +317,14 @@ export interface TranslateBatchRequest {
   context?: PageContextPayload;
 }
 
+export interface TranslationError {
+  code: string;
+  message: string;
+  retryable: boolean;
+  cooldownUntil?: number;
+  retryAfterMs?: number;
+}
+
 export interface TranslateBatchResponse {
   ok: boolean;
   requestId: string;
@@ -317,15 +332,11 @@ export interface TranslateBatchResponse {
   model: string;
   items: BatchItemOutput[];
   diagnostic: DiagnosticSnapshot;
-  error?: {
-    code: string;
-    message: string;
-    retryable: boolean;
-  };
+  error?: TranslationError;
 }
 
 export type TranslateStreamPortMessage =
-  | { type: 'start'; payload: TranslateBatchRequest }
+  | { type: 'start'; payload: TranslateBatchRequest; stream?: boolean }
   | { type: 'cancel'; requestId: string }
   | { type: 'item-ready'; requestId: string; item: BatchItemOutput }
   | { type: 'delta'; requestId: string; rawDelta: string }
@@ -333,7 +344,7 @@ export type TranslateStreamPortMessage =
   | {
       type: 'error';
       requestId: string;
-      error: { code: string; message: string; retryable: boolean };
+      error: TranslationError;
       diagnostic?: DiagnosticSnapshot;
     };
 
@@ -362,7 +373,7 @@ export interface TranslateImageResponse {
   regions: VisionBoxRegion[];
   fallbackFullText?: string;
   diagnostic: DiagnosticSnapshot;
-  error?: { code: string; message: string; retryable: boolean };
+  error?: TranslationError;
 }
 
 export interface FetchImageDataUrlRequest {

@@ -947,10 +947,9 @@ interface QueuedViewportEntry {
   priority: RequestPriority;
 }
 
-interface InFlightP1BatchTracker {
+interface ViewportBatchTracker {
   controller: AbortController;
   tasks: readonly PreparedBlockTask[];
-  hasReceivedAnyItem: boolean;
   abortedByFastScroll: boolean;
 }
 
@@ -1059,7 +1058,7 @@ function defaultBatchTransport(
   ) {
     return streamBatchTranslation(payload, callbacks, signal);
   }
-  return requestBatchTranslation(payload);
+  return requestBatchTranslation(payload, signal);
 }
 
 export class WebpageRenderer {
@@ -1097,7 +1096,7 @@ export class WebpageRenderer {
   private readonly unclampedStyles = new WeakMap<HTMLElement, SavedUnclampStyle>();
   private readonly pendingViewportQueue = new Map<HTMLElement, QueuedViewportEntry>();
   private readonly fallbackOffscreenBlocks = new Set<HTMLElement>();
-  private readonly inFlightP1Batches = new Set<InFlightP1BatchTracker>();
+  private readonly viewportBatches = new Set<ViewportBatchTracker>();
   private readonly ownedInjectedNodes = new Set<Element>();
   private readonly ownedOrigWrappers = new Set<Element>();
 
@@ -1559,6 +1558,13 @@ export class WebpageRenderer {
       : effectivePayload;
   }
 
+  private get consolidateViewport(): boolean {
+    const { providers, routing } = this.config;
+    const provider = providers[resolveProviderIdForScene('webpage', routing, providers)];
+    const limit = Math.floor(provider?.maxConcurrency ?? 4);
+    return limit > 0 && limit <= 2;
+  }
+
   private resolveBatchLimits(scene: TranslationScene): {
     maxBatchCount: number;
     maxCharsPerBatch: number;
@@ -1582,8 +1588,8 @@ export class WebpageRenderer {
       provider?.maxCharsPerBatch ?? assistant?.maxCharsPerBatch ?? 4096;
     const preferStream = provider ? provider.stream !== 'off' : false;
     const useProgressiveWaves =
-      provider?.protocol === 'openai-chat' ||
-      provider?.protocol === 'anthropic-messages';
+      (scene !== 'webpage' || !this.consolidateViewport) &&
+      (provider?.protocol === 'openai-chat' || provider?.protocol === 'anthropic-messages');
 
     return {
       maxBatchCount,
@@ -3418,14 +3424,7 @@ export class WebpageRenderer {
     }
   }
 
-  private dispatchPlan(
-    plan: BlockPlan,
-    basePriority: RequestPriority,
-  ): Promise<void> {
-    if (plan.superseded || !plan.block.isConnected) {
-      return Promise.resolve();
-    }
-
+  private collectPlanTasks(plan: BlockPlan): PreparedBlockTask[] {
     const liveSegIndices = new Set<number>();
     const activeBlockTasks = this.inFlightTasksByBlock.get(plan.block);
     if (activeBlockTasks) {
@@ -3459,6 +3458,18 @@ export class WebpageRenderer {
       }
     }
 
+    return tasks;
+  }
+
+  private dispatchPlan(
+    plan: BlockPlan,
+    basePriority: RequestPriority,
+  ): Promise<void> {
+    if (plan.superseded || !plan.block.isConnected) {
+      return Promise.resolve();
+    }
+
+    const tasks = this.collectPlanTasks(plan);
     if (tasks.length === 0) {
       if (plan.inFlightBatches === 0) {
         this.inFlightBlocks.delete(plan.block);
@@ -3480,7 +3491,7 @@ export class WebpageRenderer {
       tasks,
       maxBatchCount,
       maxCharsPerBatch,
-      true,
+      plan.scene !== 'webpage' || !this.consolidateViewport,
     );
 
     const wave0Vip =
@@ -3654,7 +3665,7 @@ export class WebpageRenderer {
   private mountBatchRetryButtons(
     batchTasks: readonly PreparedBlockTask[],
     errorMessage: string,
-    options: { forceBilingual?: boolean; priority?: RequestPriority } = {},
+    options: { forceBilingual?: boolean; priority?: RequestPriority; fullPage?: boolean } = {},
   ): void {
     this.ensureStylesInjected();
     this.ensureThemeObserver();
@@ -3781,7 +3792,7 @@ export class WebpageRenderer {
 
   private executeBatch(
     batchTasks: readonly PreparedBlockTask[],
-    options: { forceBilingual?: boolean; priority?: RequestPriority } = {},
+    options: { forceBilingual?: boolean; priority?: RequestPriority; fullPage?: boolean } = {},
   ): Promise<void> {
     if (batchTasks.length === 0) return Promise.resolve();
 
@@ -3805,7 +3816,7 @@ export class WebpageRenderer {
 
   private async executeBatchInternal(
     batchTasks: readonly PreparedBlockTask[],
-    options: { forceBilingual?: boolean; priority?: RequestPriority } = {},
+    options: { forceBilingual?: boolean; priority?: RequestPriority; fullPage?: boolean } = {},
     _onRegistered?: (p: Promise<void>) => void,
   ): Promise<void> {
     if (batchTasks.length === 0) return;
@@ -3819,15 +3830,14 @@ export class WebpageRenderer {
     this.activeControllers.add(abortController);
     this.batchTasksByController.set(abortController, batchTasks);
 
-    let p1Tracker: InFlightP1BatchTracker | null = null;
-    if (scene === 'webpage' && resolvedPriority === 1) {
-      p1Tracker = {
+    let viewportTracker: ViewportBatchTracker | null = null;
+    if (scene === 'webpage' && !options.fullPage && (resolvedPriority === 0 || resolvedPriority === 1)) {
+      viewportTracker = {
         controller: abortController,
         tasks: batchTasks,
-        hasReceivedAnyItem: false,
         abortedByFastScroll: false,
       };
-      this.inFlightP1Batches.add(p1Tracker);
+      this.viewportBatches.add(viewportTracker);
     }
 
     const batchPlans = new Set<BlockPlan>();
@@ -3889,12 +3899,16 @@ export class WebpageRenderer {
       };
     });
 
+    const url = this.getUrl();
+    const feed = /^https?:\/\/(?:[\w-]+\.)*(?:x|twitter)\.com(?:\/|$)/i.test(url) &&
+      !/^https?:\/\/[^/]+\/(?:[^/?#]+\/status\/\d+|i\/(?:article|status)\/\d+)/i.test(url);
+    if (feed) this.lastBatchTailContext = '';
     const prevContext =
       scene === 'webpage' && this.lastBatchTailContext
         ? this.lastBatchTailContext
         : undefined;
     const context = this.getPageContext(scene, prevContext);
-    if (scene === 'webpage') {
+    if (scene === 'webpage' && !feed) {
       const nextTail = buildBatchTailContext(batchTasks);
       if (nextTail) {
         this.lastBatchTailContext = nextTail;
@@ -4095,9 +4109,6 @@ export class WebpageRenderer {
     };
 
     const handlePartialOutputItem = (item: BatchItemOutput): void => {
-      if (p1Tracker) {
-        p1Tracker.hasReceivedAnyItem = true;
-      }
       if (abortController.signal.aborted) return;
       if (renderedTransBySlot.has(item.id)) return;
       const task = slotMap.get(item.id);
@@ -4154,9 +4165,6 @@ export class WebpageRenderer {
     const provisionalStreamedSlots = new Set<number>();
 
     const applyOutputItem = (item: BatchItemOutput) => {
-      if (p1Tracker) {
-        p1Tracker.hasReceivedAnyItem = true;
-      }
       if (abortController.signal.aborted) return;
       if (item.partial) {
         handlePartialOutputItem(item);
@@ -4351,7 +4359,7 @@ export class WebpageRenderer {
 
     const cleanupAbortedBatchTasks = () => {
       cancelPendingSlotRafs();
-      if (p1Tracker?.abortedByFastScroll || batchSessionGen !== this.sessionGen) {
+      if (viewportTracker?.abortedByFastScroll || batchSessionGen !== this.sessionGen) {
         return;
       }
       this.runInternalDomMutation(() => {
@@ -4393,11 +4401,6 @@ export class WebpageRenderer {
       const response = await this.transport(
         payload,
         {
-          onDelta: () => {
-            if (p1Tracker) {
-              p1Tracker.hasReceivedAnyItem = true;
-            }
-          },
           onItemReady: (item) => {
             applyOutputItem(item);
           },
@@ -4466,6 +4469,11 @@ export class WebpageRenderer {
       for (const outItem of response.items) {
         applyOutputItem(outItem);
       }
+      // The background stores backup results under their own generation keys.
+      // Avoid pinning those translations to the primary's local page cache.
+      if (response.providerId !== providerId && this.config.providers[providerId]?.fallbackProviderId) {
+        for (const task of batchTasks) this.cache.delete(task.cacheKey);
+      }
 
       const missingTasks = batchTasks.filter(
         (_, idx) => !renderedTransBySlot.has(idx + 1),
@@ -4496,7 +4504,7 @@ export class WebpageRenderer {
       this.activeControllers.delete(abortController);
       this.batchTasksByController.delete(abortController);
       for (const p of batchPlans) {
-        if (!p1Tracker?.abortedByFastScroll) {
+        if (!viewportTracker?.abortedByFastScroll) {
           p.inFlightBatches = Math.max(0, p.inFlightBatches - 1);
         }
         p.controllers.delete(abortController);
@@ -4520,8 +4528,8 @@ export class WebpageRenderer {
         }
       }
       if (batchSessionGen === this.sessionGen) {
-        if (p1Tracker) {
-          this.inFlightP1Batches.delete(p1Tracker);
+        if (viewportTracker) {
+          this.viewportBatches.delete(viewportTracker);
         }
         for (const task of batchTasks) {
           const activePlan = this.blockPlans.get(task.block);
@@ -4556,7 +4564,7 @@ export class WebpageRenderer {
     isStrictlyVisible: boolean;
     isWithinLookahead: boolean;
     shouldEvictQueued: boolean;
-    shouldEvictInFlightP1: boolean;
+    shouldEvictInFlight: boolean;
   } {
     const vh = this.getViewportHeight();
     try {
@@ -4573,27 +4581,28 @@ export class WebpageRenderer {
           isStrictlyVisible: true,
           isWithinLookahead: true,
           shouldEvictQueued: false,
-          shouldEvictInFlightP1: false,
+          shouldEvictInFlight: false,
         };
       }
       const isStrictlyVisible = rect.bottom > 0 && rect.top < vh;
+      const compact = this.consolidateViewport;
       const isWithinLookahead =
-        !isStrictlyVisible && rect.bottom >= -300 && rect.top <= vh + 2200;
-      const shouldEvictQueued = rect.bottom < -600 || rect.top > vh + 2600;
-      const shouldEvictInFlightP1 =
-        rect.bottom < -1200 || rect.top > vh + 3000;
+        !isStrictlyVisible && rect.bottom >= -300 && rect.top <= vh + (compact ? 600 : 2200);
+      const shouldEvictQueued = rect.bottom < -600 || rect.top > vh + (compact ? 750 : 2600);
+      const shouldEvictInFlight =
+        rect.bottom < (compact ? -450 : -1200) || rect.top > vh + (compact ? 900 : 3000);
       return {
         isStrictlyVisible,
         isWithinLookahead,
         shouldEvictQueued,
-        shouldEvictInFlightP1,
+        shouldEvictInFlight,
       };
     } catch {
       return {
         isStrictlyVisible: true,
         isWithinLookahead: true,
         shouldEvictQueued: false,
-        shouldEvictInFlightP1: false,
+        shouldEvictInFlight: false,
       };
     }
   }
@@ -4813,7 +4822,12 @@ export class WebpageRenderer {
       if (plan) {
         this.blockPlans.set(block, plan);
         this.renderPlan(plan);
-        void this.dispatchPlan(plan, vpState.isStrictlyVisible ? 0 : 1);
+        if (this.consolidateViewport) {
+          const tasks = vpState.isStrictlyVisible ? p0Tasks : p1Tasks;
+          for (const task of this.collectPlanTasks(plan)) tasks.push(task);
+        } else {
+          void this.dispatchPlan(plan, vpState.isStrictlyVisible ? 0 : 1);
+        }
         continue;
       }
 
@@ -4849,12 +4863,14 @@ export class WebpageRenderer {
       this.resolveBatchLimits('webpage');
 
     for (const task of p0Tasks) {
+      if (task.seg) continue;
       this.mountBlockLoadingIndicator(
         task.block,
         task.tokenized.plainTextLength,
       );
     }
     for (const task of p1Tasks) {
+      if (task.seg) continue;
       this.mountBlockLoadingIndicator(
         task.block,
         task.tokenized.plainTextLength,
@@ -4863,6 +4879,21 @@ export class WebpageRenderer {
 
     this.sessionTotalBlocks += p0Tasks.length + p1Tasks.length;
     this.refreshStatusPill();
+
+    if (this.consolidateViewport) {
+      // Fill spare visible-batch capacity from the near viewport, preserving P0 order.
+      const visible = new Set(p0Tasks);
+      for (const batch of packIntoBatches([...p0Tasks, ...p1Tasks], maxBatchCount, maxCharsPerBatch)) {
+        const pending = this.executeBatch(batch, { priority: visible.has(batch[0]) ? 0 : 1 });
+        for (const plan of new Set(batch.map(task => task.seg?.plan))) {
+          if (!plan) continue;
+          plan.batchPromises.add(pending);
+          void pending.finally(() => plan.batchPromises.delete(pending));
+          this.inFlightBlockPromises.set(plan.block, Promise.all(plan.batchPromises).then(() => {}));
+        }
+      }
+      return;
+    }
 
     const p0Batches =
       p0Tasks.length > 0
@@ -4891,7 +4922,7 @@ export class WebpageRenderer {
     this.flushTimer = setTimeout(() => {
       this.flushTimer = null;
       this.flushViewportQueue();
-    }, this.flushDelayMs);
+    }, this.consolidateViewport ? Math.max(180, this.flushDelayMs) : this.flushDelayMs);
   }
 
   private ensureIntersectionObserver(): IntersectionObserver | null {
@@ -4941,17 +4972,17 @@ export class WebpageRenderer {
       },
       {
         root: null,
-        rootMargin: VIEWPORT_ROOT_MARGIN,
+        rootMargin: this.consolidateViewport ? '300px 0px 600px 0px' : VIEWPORT_ROOT_MARGIN,
         threshold: 0,
       },
     );
     return this.intersectionObserver;
   }
 
-  private evictFarScrolledInFlightP1Batches(): void {
+  private evictStaleViewportBatches(disconnectedOnly = false): void {
     if (!this.active) return;
 
-    if (this.fallbackOffscreenBlocks.size > 0) {
+    if (!disconnectedOnly && this.fallbackOffscreenBlocks.size > 0) {
       const newlyReachable: HTMLElement[] = [];
       for (const blk of Array.from(this.fallbackOffscreenBlocks)) {
         if (!blk.isConnected) {
@@ -4971,32 +5002,43 @@ export class WebpageRenderer {
       }
     }
 
-    if (this.inFlightP1Batches.size === 0) return;
+    if (this.viewportBatches.size === 0) return;
 
     let didEvictAny = false;
-    for (const tracker of Array.from(this.inFlightP1Batches)) {
-      if (tracker.hasReceivedAnyItem || tracker.controller.signal.aborted) {
+    for (const tracker of Array.from(this.viewportBatches)) {
+      if (tracker.controller.signal.aborted) {
         continue;
       }
-      const connectedTasks = tracker.tasks.filter((t) => t.block.isConnected);
-      if (connectedTasks.length === 0) continue;
+      // A cache hit or an early streamed slot does not keep its queued neighbors alive.
+      const unfinished = tracker.tasks.filter(task => !task.settled && !task.superseded);
+      if (!unfinished.length) continue;
+      const connectedTasks = unfinished.filter(t => t.block.isConnected);
+      if (connectedTasks.length && disconnectedOnly) continue;
 
       const allFarAway = connectedTasks.every(
-        (t) => this.classifyBlockViewportState(t.block).shouldEvictInFlightP1,
+        (t) => this.classifyBlockViewportState(t.block).shouldEvictInFlight,
       );
       if (!allFarAway) continue;
 
       tracker.abortedByFastScroll = true;
-      this.inFlightP1Batches.delete(tracker);
+      this.viewportBatches.delete(tracker);
       this.sessionTotalBlocks = Math.max(
         this.sessionDoneBlocks,
-        this.sessionTotalBlocks - tracker.tasks.length,
+        this.sessionTotalBlocks - unfinished.length,
       );
 
       const evictedPlans = new Set<BlockPlan>();
       for (const task of tracker.tasks) {
         if (task.seg) {
           evictedPlans.add(task.seg.plan);
+          const segment = task.seg.plan.segments[task.seg.index];
+          if (segment?.state === 'streaming') {
+            segment.state = 'pending';
+            segment.trans = undefined;
+            segment.domEl = undefined;
+            segment.streamTextNode = undefined;
+            segment.lastPaintLen = 0;
+          }
         }
       }
       for (const p of evictedPlans) {
@@ -5067,7 +5109,7 @@ export class WebpageRenderer {
 
       if (elapsed >= SCROLL_EVICTION_THROTTLE_MS && this.scrollThrottleTimer === null) {
         this.lastScrollCheckAt = now;
-        this.evictFarScrolledInFlightP1Batches();
+        this.evictStaleViewportBatches();
         return;
       }
 
@@ -5079,7 +5121,7 @@ export class WebpageRenderer {
       this.scrollThrottleTimer = setTimeout(() => {
         this.scrollThrottleTimer = null;
         this.lastScrollCheckAt = Date.now();
-        this.evictFarScrolledInFlightP1Batches();
+        this.evictStaleViewportBatches();
       }, waitMs);
     };
 
@@ -5161,7 +5203,8 @@ export class WebpageRenderer {
         ) {
           this.renderPlan(activePlan);
           const vp = this.classifyBlockViewportState(block);
-          void this.dispatchPlan(activePlan, vp.isStrictlyVisible ? 0 : 1);
+          if (vp.shouldEvictQueued) this.observeOffscreenBlock(block);
+          else void this.dispatchPlan(activePlan, vp.isStrictlyVisible ? 0 : 1);
         }
         return;
       }
@@ -5345,7 +5388,9 @@ export class WebpageRenderer {
         continue;
       }
 
-      const plan = this.planBlock(prepared);
+      // With few slots, defer segmentation too so multi-paragraph posts
+      // share a flush with their neighbors instead of each starting a call.
+      const plan = this.consolidateViewport ? null : this.planBlock(prepared);
       if (plan) {
         this.observedBlocks.add(block);
         this.blockPlans.set(block, plan);
@@ -5364,6 +5409,7 @@ export class WebpageRenderer {
     }
 
     const canFireHeroWave =
+      !this.consolidateViewport &&
       this.translatedBlockSet.size === 0 &&
       this.inFlightBlockSet.size === 0 &&
       this.pendingViewportQueue.size === 0 &&
@@ -5660,6 +5706,7 @@ export class WebpageRenderer {
       this.spaMutationTimer = setTimeout(() => {
         this.spaMutationTimer = null;
         if (!this.active) return;
+        this.evictStaleViewportBatches(true);
         this.pruneDisconnectedNodes();
         if (this.pendingSpaRoots.size === 0) return;
         const roots = Array.from(this.pendingSpaRoots);
@@ -5968,7 +6015,7 @@ export class WebpageRenderer {
     this.inFlightTasksByBlock.clear();
     this.blockPlans.clear();
     this.recentPrefixes.clear();
-    this.inFlightP1Batches.clear();
+    this.viewportBatches.clear();
     this.inFlightBlockSet.clear();
     this.translatedBlockSet.clear();
     this.failedBlockTasks.clear();
@@ -6111,6 +6158,8 @@ export class WebpageRenderer {
       this.resolveEffectiveStyleGuide(scene, cfg),
       providerId,
       provider?.model ?? '',
+      provider?.maxConcurrency,
+      provider?.fallbackProviderId,
       hashProviderGenerationFingerprint(provider),
       provider?.assistantId ?? '',
       hashAssistantFingerprint(assistant),

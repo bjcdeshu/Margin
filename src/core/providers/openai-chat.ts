@@ -39,6 +39,10 @@ function applyOpenAiThinkingPolicy(
   omitReasoningEffort = false,
 ): void {
   const { thinkingPolicy, preset, model } = provider;
+  if (thinkingPolicy.mode === 'low') {
+    if (!omitReasoningEffort) body.reasoning_effort = 'low';
+    return;
+  }
   if (thinkingPolicy.mode === 'provider-default') {
     // Scene-aware light reasoning: use `reasoning_effort: 'low'` on realtime feed/hover/subtitle
     // scenes for OpenAI reasoning models so first token arrives without 1–2s medium reasoning delay.
@@ -221,6 +225,7 @@ export async function executeOpenAiChatCall(
         await scope.race(response.arrayBuffer()),
       );
       throw new ProviderHttpError({
+        retryAfter: response.headers?.get?.('Retry-After'),
         status: response.status,
         bodyText: errorText,
         endpoint,

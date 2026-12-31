@@ -46,6 +46,61 @@ function makeMockDiagnostic(): DiagnosticSnapshot {
 }
 
 describe('P0-2 independent subtitle batching & id anti-spillover lock', () => {
+  it('replans only relevant expired cues and preserves the repair budget and completed hits', async () => {
+    const requests: string[][] = [];
+    const failures: unknown[] = [];
+    let expire!: (response: TranslateBatchResponse) => void;
+    const scheduler = new SubtitleBatchScheduler({
+      maxImmediateConcurrency: 1, maxCueRetries: 1,
+      onBatchError: err => failures.push(err),
+      translateBatch: async req => {
+        requests.push(req.items.map(it => it.text));
+        if (requests.length === 1) return new Promise(resolve => { expire = resolve; });
+        // The first actual upstream miss should still receive its normal repair.
+        return {
+          ok: true, requestId: req.requestId, providerId: 'p', model: 'test',
+          items: requests.length === 2 ? [] : [{ id: 1, trans: '当前字幕' }],
+          diagnostic: makeMockDiagnostic(),
+        };
+      },
+    });
+    scheduler.loadCues('video', ['Past', 'Current', 'Cached'].map((text, i) => ({
+      text, tStartMs: i * 10000, dDurationMs: 3000,
+    })));
+    scheduler.updatePlayhead(10500);
+    expire({
+      ok: false, requestId: 'expired', providerId: 'p', model: 'test',
+      error: { code: 'QUEUE_EXPIRED', message: 'expired', retryable: false },
+      items: [{ id: 3, trans: '缓存字幕' }], diagnostic: makeMockDiagnostic(),
+    });
+    await scheduler.waitForIdle();
+    expect(requests).toEqual([['Past', 'Current', 'Cached'], ['Current'], ['Current']]);
+    expect(failures).toEqual([]);
+    expect(scheduler.getCues().map(c => c.trans)).toEqual([undefined, '当前字幕', '缓存字幕']);
+    scheduler.updatePlayhead(0, { seek: true });
+    await scheduler.waitForIdle();
+    expect(requests[3]).toEqual(['Past']);
+  });
+
+  it('bounds repeated expiry rejections and allows a fresh seek even with zero cue retries', async () => {
+    let calls = 0;
+    const scheduler = new SubtitleBatchScheduler({
+      maxCueRetries: 0,
+      translateBatch: async req => {
+        if (++calls <= 2) throw Object.assign(new Error('expired'), { code: 'QUEUE_EXPIRED' });
+        return { ok: true, requestId: req.requestId, providerId: 'p', model: 'test',
+          items: [{ id: 1, trans: '当前字幕' }], diagnostic: makeMockDiagnostic() };
+      },
+    });
+    scheduler.loadCues('video', [{ text: 'Current', tStartMs: 0, dDurationMs: 3000 }]);
+    await scheduler.waitForIdle();
+    expect(calls).toBe(2);
+    scheduler.updatePlayhead(500, { seek: true });
+    await scheduler.waitForIdle();
+    expect(calls).toBe(3);
+    expect(scheduler.getCues()[0].trans).toBe('当前字幕');
+  });
+
   it('resolves subtitle batch limit (default 17) completely independent of webpage batching', () => {
     expect(resolveSubtitleBatchLimits()).toEqual({
       maxBatchCount: DEFAULT_SUBTITLE_BATCH_COUNT,

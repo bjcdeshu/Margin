@@ -106,7 +106,9 @@ function normalizeGenerationPolicySignature(params: {
     effectiveTempValue !== undefined ? `t:${effectiveTempValue}` : 't:omit';
 
   let thinkingSig = 'k:provider-default';
-  if (thinkingPolicy?.mode === 'disabled') {
+  if (thinkingPolicy?.mode === 'low') {
+    thinkingSig = 'k:low';
+  } else if (thinkingPolicy?.mode === 'disabled') {
     thinkingSig = 'k:disabled';
   } else if (thinkingPolicy?.mode === 'enabled') {
     thinkingSig = `k:enabled:${thinkingPolicy.budgetTokens ?? ''}`;

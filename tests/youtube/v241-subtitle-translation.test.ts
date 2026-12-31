@@ -70,7 +70,9 @@ describe('v2.4.1 subtitle output validation', () => {
     }
   });
 
-  it('keeps cached neighbors visible after a 429 and only retries the poisoned miss on seek', async () => {
+  it('keeps cached neighbors visible and defers a seek retry of the poisoned miss until cooldown ends', async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
     const { translateBatch, cache, fetchImpl } = mockRouter([]);
     vi.spyOn(cache, 'getMany').mockImplementationOnce(async keys => {
       cache.set(keys[1], rewrite);
@@ -93,6 +95,10 @@ describe('v2.4.1 subtitle output validation', () => {
       choices: [{ message: { content: correct }, finish_reason: 'stop' }],
     })));
     scheduler.updatePlayhead(2000, { seek: true });
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(translateBatch).toHaveBeenCalledOnce();
+    expect(fetchImpl).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
     await scheduler.waitForIdle();
     expect(translateBatch.mock.calls[1][0].items.map(i => i.text)).toEqual([source]);
     expect(scheduler.getCues().map(c => c.trans)).toEqual(['第一句', correct, '第三句']);

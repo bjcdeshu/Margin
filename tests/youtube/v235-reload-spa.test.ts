@@ -1,3 +1,4 @@
+import { postFixture } from './bridge-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BRAND } from '@shared/brand';
 import { createDefaultMarginConfig } from '@shared/constants';
@@ -103,7 +104,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     await isolated.start();
 
     // Deliver cues + playhead tick BEFORE #movie_player is mounted in DOM
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -114,7 +115,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -136,7 +137,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     playerEl.className = 'html5-video-player';
     document.body.appendChild(playerEl);
 
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -196,7 +197,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     expect(document.getElementById(NATIVE_YT_HIDE_STYLE_ID)).toBeNull();
 
     // Render active cue on ctrlOld
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -207,7 +208,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -230,7 +231,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
 
     // Invalidate extension context -> next bridge message triggers destroy({ contextInvalidated: true })
     (globalThis as { chrome?: unknown }).chrome = { runtime: { id: undefined } };
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -262,7 +263,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     });
     await ctrlA.start();
 
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -273,7 +274,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -296,7 +297,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       translateBatch: createMockTranslateFn('B:'),
     });
     await ctrlB.start();
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -307,7 +308,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -342,7 +343,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     expect(destroyC1Spy).toHaveBeenCalledTimes(1);
     await new Promise((r) => setTimeout(r, 20));
 
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -353,7 +354,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -436,7 +437,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     await window.fetch(
       'https://www.youtube.com/api/timedtext?v=initialVidA&lang=en&fmt=json3',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -465,7 +466,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     ).toBe(true);
 
     // Also test ISOLATED-side stashing when caption-track-captured arrives before page URL updates
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -481,7 +482,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     // Now URL updates to KYHx0DI6mSo and yt-navigate-finish fires -> MAIN promotes stashed track & replays!
     setHappyUrl('https://www.youtube.com/watch?v=KYHx0DI6mSo');
     window.dispatchEvent(new Event('yt-navigate-finish'));
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -507,7 +508,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
 
     // Now switch URL to thirdSpaVid -> ISOLATED drains its stashed capture on playhead-tick!
     setHappyUrl('https://www.youtube.com/watch?v=thirdSpaVid');
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -741,7 +742,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       translateBatch: createMockTranslateFn('V2:'),
     });
     await isoV2.start();
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',
@@ -855,7 +856,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     expect(fetchedPerfUrls).toEqual([signedPotUrl]);
 
     // Repeated `request-active-captions` / `refresh()` for the same video MUST NOT loop dead perf URLs!
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceIsolated,
         type: 'request-active-captions',
@@ -892,7 +893,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     await isolatedCtrl.start();
 
     // 1. Stash a `tlang=zh-Hans` track on `oldStaleVid` (whose source track never arrives), then navigate to `earlyTlangVid`
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -914,7 +915,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     await new Promise((r) => setTimeout(r, 20));
 
     // 2. While `configLoaded === true` and `scheduler` still has 0 cues for `earlyTlangVid`, YouTube delivers an unrelated French `tlang` AND the matching English `tlang` FIRST!
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -929,7 +930,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -948,7 +949,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
     expect(isolatedCtrl.getCues()).toHaveLength(0);
 
     // 3. Primary English source track arrives AFTER `tlang` -> immediately consumes stashed `tlang` BEFORE `scheduler.loadCues` pumps!
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'caption-track-captured',
@@ -963,7 +964,7 @@ describe('v2.3.5 YouTube Reload Resilience, Suppress Leak Prevention & SPA Stash
       } satisfies YoutubeMainBridgeMessage,
       '*',
     );
-    window.postMessage(
+    postFixture(
       {
         source: BRAND.ytBridgeSourceMain,
         type: 'playhead-tick',

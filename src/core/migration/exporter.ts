@@ -1,3 +1,4 @@
+import { PREFIXED_API_KEY_RE } from '@core/diagnostics';
 import type {
   ExportMarginOptions,
   MarginConfig,
@@ -12,7 +13,7 @@ const SENSITIVE_HEADER_NAME_RE =
   /^(?:authorization|proxy-authorization|x-api-key|api-key|x-goog-api-key|x-auth-token|x-access-token|cookie|set-cookie)$|(?:api[-_]?key|auth|token|secret|password|credential)/i;
 
 const SENSITIVE_HEADER_VALUE_RE =
-  /^\s*(?:Bearer|Basic|Token|Digest)\s+\S+|\bsk-[A-Za-z0-9_-]{8,}\b/i;
+  /^\s*(?:Bearer|Basic|Token|Digest)\s+\S+/i;
 
 const SAFE_DEEPLX_PATH_SEGMENT_RE =
   /^(?:translate|dl|api|deeplx|deepl|service|proxy|v\d+)$/i;
@@ -20,7 +21,9 @@ const SAFE_DEEPLX_PATH_SEGMENT_RE =
 const SENSITIVE_QUERY_PARAM_RE =
   /^(?:key|api[-_]?key|x[-_]?api[-_]?key|token|access[-_]?token|auth|auth[-_]?key|auth[-_]?token|secret|password)$/i;
 
-const EMBEDDED_API_KEY_SEGMENT_RE = /^(?:sk-[A-Za-z0-9_-]{8,}|dplx_[A-Za-z0-9_-]{6,})$/;
+function containsCredential(value: string): boolean {
+  return PREFIXED_API_KEY_RE.test(value) || /\bdplx_[A-Za-z0-9_-]{6,}/i.test(value);
+}
 
 function restoreRedactedSentinel(value: string): string {
   return value.split(REDACTED_URL_SENTINEL).join(REDACTED_PLACEHOLDER);
@@ -35,7 +38,7 @@ export function redactProviderUrl(rawUrl: string, isDeeplxProvider: boolean): st
   const trimmed = String(rawUrl ?? '').trim();
   if (!trimmed) return trimmed;
 
-  const sentinelUrl = trimmed
+  const sentinelUrl = trimmed.split('#', 1)[0]
     .split(REDACTED_PLACEHOLDER)
     .join(REDACTED_URL_SENTINEL)
     .replace(/%3credacted%3e/gi, REDACTED_URL_SENTINEL);
@@ -51,7 +54,8 @@ export function redactProviderUrl(rawUrl: string, isDeeplxProvider: boolean): st
         /([?&](?:key|api[-_]?key|x[-_]?api[-_]?key|token|access[-_]?token|auth|auth[-_]?key|auth[-_]?token|secret|password)=)[^&#\s]*/gi,
         `$1${REDACTED_PLACEHOLDER}`,
       )
-      .replace(/\b(?:sk-[A-Za-z0-9_-]{8,}|dplx_[A-Za-z0-9_-]{6,})\b/g, REDACTED_PLACEHOLDER);
+      .replace(new RegExp(PREFIXED_API_KEY_RE.source, 'gi'), REDACTED_PLACEHOLDER)
+      .replace(/\bdplx_[A-Za-z0-9_-]{6,}/gi, REDACTED_PLACEHOLDER);
     return restoreRedactedSentinel(fallback);
   }
 
@@ -72,11 +76,13 @@ export function redactProviderUrl(rawUrl: string, isDeeplxProvider: boolean): st
     ) {
       return REDACTED_PLACEHOLDER;
     }
+    try {
+      if (containsCredential(decodeURIComponent(seg))) return REDACTED_PLACEHOLDER;
+    } catch {
+      return REDACTED_PLACEHOLDER;
+    }
     if (seg.includes(REDACTED_URL_SENTINEL)) {
       return restoreRedactedSentinel(seg);
-    }
-    if (EMBEDDED_API_KEY_SEGMENT_RE.test(seg)) {
-      return REDACTED_PLACEHOLDER;
     }
     if (treatAsDeeplx && !SAFE_DEEPLX_PATH_SEGMENT_RE.test(seg)) {
       return REDACTED_PLACEHOLDER;
@@ -94,7 +100,7 @@ export function redactProviderUrl(rawUrl: string, isDeeplxProvider: boolean): st
     const cleanKey = restoreRedactedSentinel(encodeURIComponent(key));
     if (
       SENSITIVE_QUERY_PARAM_RE.test(key) ||
-      EMBEDDED_API_KEY_SEGMENT_RE.test(value) ||
+      containsCredential(value) ||
       value === REDACTED_URL_SENTINEL
     ) {
       queryParts.push(`${cleanKey}=${REDACTED_PLACEHOLDER}`);
@@ -110,7 +116,7 @@ export function redactProviderUrl(rawUrl: string, isDeeplxProvider: boolean): st
   const schemePrefix = hasExplicitScheme ? `${parsed.protocol}//` : '';
 
   return restoreRedactedSentinel(
-    `${schemePrefix}${authPrefix}${parsed.host}${rebuiltPath}${queryString}${parsed.hash}`,
+    `${schemePrefix}${authPrefix}${parsed.host}${rebuiltPath}${queryString}`,
   );
 }
 
@@ -131,7 +137,7 @@ function redactProviderSecrets(provider: ProviderConfig): void {
       const valueStr = String(headerValue ?? '');
       if (
         SENSITIVE_HEADER_NAME_RE.test(headerName.trim()) ||
-        SENSITIVE_HEADER_VALUE_RE.test(valueStr)
+        SENSITIVE_HEADER_VALUE_RE.test(valueStr) || containsCredential(valueStr)
       ) {
         continue;
       }

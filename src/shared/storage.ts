@@ -162,6 +162,20 @@ export function backfillStoredConfig(stored: MarginConfig): {
   let mutated = false;
   const defaults = createDefaultMarginConfig();
 
+  for (const provider of Object.values(stored.providers ?? {})) {
+    if (!provider) continue;
+    if (!['provider-default', 'low', 'disabled', 'enabled'].includes(provider.thinkingPolicy?.mode) ||
+        (provider.thinkingPolicy.mode === 'low' && provider.protocol !== 'openai-chat')) {
+      provider.thinkingPolicy = { mode: 'provider-default' };
+      mutated = true;
+    }
+    const id = provider.fallbackProviderId;
+    if (id !== undefined && (typeof id !== 'string' || !id || id === provider.id || !Object.hasOwn(stored.providers, id))) {
+      delete provider.fallbackProviderId;
+      mutated = true;
+    }
+  }
+
   // 1. Subtitle scales & preset backfill
   if (!stored.subtitles) {
     stored.subtitles = structuredClone(defaults.subtitles);
@@ -442,19 +456,61 @@ async function readPrunedCapabilityCacheUnlocked(): Promise<ModelCapabilityMap> 
   return pruned;
 }
 
-export async function getCapabilityCache(): Promise<ModelCapabilityMap> {
-  if (storageKeyLocks.has(BRAND.storageKeyCapabilityCache)) {
-    return withStorageKeyLock(BRAND.storageKeyCapabilityCache, () =>
-      readPrunedCapabilityCacheUnlocked(),
-    );
+// Share cold reads. Learning is visible before best-effort persistence completes.
+let capabilityRead: Promise<ModelCapabilityMap> | undefined;
+let learned: ModelCapabilityMap = {};
+let watchingCapabilities = false;
+
+function invalidateCapabilities() {
+  capabilityRead = undefined;
+  learned = {};
+}
+
+function loadCapabilities(): Promise<ModelCapabilityMap> {
+  if (!watchingCapabilities && typeof globalThis.chrome?.storage?.onChanged?.addListener === 'function') {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      const change = changes[BRAND.storageKeyCapabilityCache];
+      if (area !== 'local' || !change) return;
+      if (!change.newValue || Object.keys(change.newValue).length === 0) invalidateCapabilities();
+      else {
+        const persisted = change.newValue as ModelCapabilityMap;
+        for (const [key, local] of Object.entries(learned)) {
+          if (persisted[key]?.updatedAt >= local.updatedAt) delete learned[key];
+        }
+        capabilityRead = Promise.resolve(persisted);
+      }
+    });
+    watchingCapabilities = true;
   }
-  return readPrunedCapabilityCacheUnlocked();
+  capabilityRead ??= readPrunedCapabilityCacheUnlocked().catch(() => {
+    capabilityRead = undefined;
+    return {};
+  });
+  return capabilityRead;
+}
+
+export async function getModelCapability(key: string): Promise<ModelCapabilityEntry | undefined> {
+  const saved = (await loadCapabilities())[key];
+  const entry = learned[key] ? { ...saved, ...learned[key] } : saved;
+  return entry && Date.now() - entry.updatedAt <= CAPABILITY_TTL_MS ? entry : undefined;
+}
+
+export async function getCapabilityCache(): Promise<ModelCapabilityMap> {
+  const cache = { ...await loadCapabilities() };
+  for (const [key, entry] of Object.entries(learned)) {
+    cache[key] = { ...cache[key], ...entry };
+  }
+  for (const key of Object.keys(cache)) {
+    if (Date.now() - cache[key].updatedAt > CAPABILITY_TTL_MS) delete cache[key];
+  }
+  return cache;
 }
 
 export async function recordModelCapability(
   capabilityKey: string,
   entry: ModelCapabilityEntry,
 ): Promise<void> {
+  learned[capabilityKey] = { ...learned[capabilityKey], ...entry };
   try {
     await withStorageKeyLock(BRAND.storageKeyCapabilityCache, async () => {
       const cache = await readPrunedCapabilityCacheUnlocked();
@@ -470,6 +526,8 @@ export async function recordModelCapability(
 }
 
 export async function clearCapabilityCache(): Promise<void> {
+  invalidateCapabilities();
+  capabilityRead = Promise.resolve({});
   return withStorageKeyLock(BRAND.storageKeyCapabilityCache, () =>
     rawSet(BRAND.storageKeyCapabilityCache, {}),
   );
@@ -479,31 +537,42 @@ async function readDiagnosticsLogUnlocked(): Promise<DiagnosticSnapshot[]> {
   return (await rawGet<DiagnosticSnapshot[]>(BRAND.storageKeyDiagnostics)) ?? [];
 }
 
+let diagnosticTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingDiagnostics: DiagnosticSnapshot[] = [];
+let diagnosticLimit = 50;
+
+function flushDiagnostics(): Promise<void> {
+  clearTimeout(diagnosticTimer);
+  diagnosticTimer = undefined;
+  const batch = pendingDiagnostics;
+  if (!batch.length) return Promise.resolve();
+  pendingDiagnostics = [];
+  const limit = diagnosticLimit;
+  return withStorageKeyLock(BRAND.storageKeyDiagnostics, async () => {
+    const existing = await readDiagnosticsLogUnlocked();
+    await rawSet(BRAND.storageKeyDiagnostics, batch.concat(existing).slice(0, limit));
+  }).catch(() => {});
+}
+
 export async function getDiagnosticsLog(): Promise<DiagnosticSnapshot[]> {
-  if (storageKeyLocks.has(BRAND.storageKeyDiagnostics)) {
-    return withStorageKeyLock(BRAND.storageKeyDiagnostics, () =>
-      readDiagnosticsLogUnlocked(),
-    );
-  }
-  return readDiagnosticsLogUnlocked();
+  await flushDiagnostics();
+  return withStorageKeyLock(BRAND.storageKeyDiagnostics, readDiagnosticsLogUnlocked);
 }
 
 export async function appendDiagnosticSnapshot(
   snapshot: DiagnosticSnapshot,
   maxEntries = 50,
 ): Promise<void> {
-  try {
-    await withStorageKeyLock(BRAND.storageKeyDiagnostics, async () => {
-      const existing = await readDiagnosticsLogUnlocked();
-      const next = [snapshot, ...existing].slice(0, maxEntries);
-      await rawSet(BRAND.storageKeyDiagnostics, next);
-    });
-  } catch {
-    // Best-effort telemetry: never fail live translations on storage quota errors
-  }
+  diagnosticLimit = maxEntries;
+  pendingDiagnostics.unshift(snapshot);
+  if (pendingDiagnostics.length > maxEntries) pendingDiagnostics.length = maxEntries;
+  diagnosticTimer ??= setTimeout(() => void flushDiagnostics(), 100);
 }
 
 export async function clearDiagnosticsLog(): Promise<void> {
+  pendingDiagnostics = [];
+  clearTimeout(diagnosticTimer);
+  diagnosticTimer = undefined;
   return withStorageKeyLock(BRAND.storageKeyDiagnostics, () =>
     rawSet(BRAND.storageKeyDiagnostics, []),
   );
@@ -554,6 +623,11 @@ function pinHappyDomMutationObserverCallbacksForTests(): void {
 
 /** Test-only helper to reset in-memory storage between unit tests. */
 export function resetMemoryStorageForTests(): void {
+  invalidateCapabilities();
+  watchingCapabilities = false;
+  clearTimeout(diagnosticTimer);
+  diagnosticTimer = undefined;
+  pendingDiagnostics = [];
   memoryFallback.clear();
   memoryListeners.clear();
   storageKeyLocks.clear();

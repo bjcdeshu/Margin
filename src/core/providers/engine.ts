@@ -10,7 +10,7 @@ import {
   protectGlossaryTokens,
   restoreGlossaryTokens,
 } from '@core/prompts';
-import { getCapabilityCache, recordModelCapability } from '@shared/storage';
+import { getModelCapability, recordModelCapability } from '@shared/storage';
 import {
   makeCapabilityKey,
   resolveEffectiveTemperature,
@@ -37,7 +37,9 @@ import {
   executeOpenAiChatCall,
 } from './openai-chat';
 import {
-  abortableSleep,
+  ProviderGateError,
+  type RequestTiming,
+  VIEWPORT_QUEUE_TTL_MS,
   defaultProviderPool,
   resolveRequestPriority,
 } from './pool';
@@ -91,6 +93,7 @@ function resolveStreamEnabled(
 }
 
 interface SelfHealingAiExecutionInput extends ProviderRuntimeEnv {
+  timing: RequestTiming;
   scene: TranslationScene | 'service-test';
   codecId: PromptCodecId;
   provider: ProviderConfig;
@@ -142,8 +145,7 @@ async function runSelfHealingAiCompletion(
   const t0 = Date.now();
   const resolvedEndpoint = resolveEndpointForProvider(provider);
   const capabilityKey = makeCapabilityKey(resolvedEndpoint, provider.model);
-  const capabilityCache = await getCapabilityCache();
-  const cachedCapability = capabilityCache[capabilityKey];
+  const cachedCapability = await getModelCapability(capabilityKey);
 
   const resolvedTemp = resolveEffectiveTemperature({
     model: provider.model,
@@ -181,6 +183,7 @@ async function runSelfHealingAiCompletion(
     let deltasEmittedThisAttempt = 0;
     const wrappedOnDelta = onDelta
       ? (delta: string) => {
+          input.timing.firstDeltaMs ??= Date.now() - t0;
           deltasEmittedThisAttempt++;
           onDelta(delta);
         }
@@ -199,13 +202,12 @@ async function runSelfHealingAiCompletion(
         stream,
       }).reasoning_effort !== undefined;
 
-    const apiKey = pool.acquireApiKey(provider.id, provider.apiKeys);
-
     try {
       const callResult = await pool.schedule(
         provider,
         signal,
         async () => {
+          const apiKey = pool.acquireApiKey(provider.id, provider.apiKeys);
           if (provider.protocol === 'anthropic-messages') {
             return executeAnthropicMessagesCall({
               provider,
@@ -243,6 +245,8 @@ async function runSelfHealingAiCompletion(
           });
         },
         effectivePriority,
+        input.timing,
+        queueLifetime(scene, effectivePriority),
       );
 
       return {
@@ -258,7 +262,7 @@ async function runSelfHealingAiCompletion(
         retryable: false,
       };
     } catch (err) {
-      if (isAbortError(err) || signal?.aborted) {
+      if (err instanceof ProviderGateError || isAbortError(err) || signal?.aborted) {
         throw err;
       }
 
@@ -279,7 +283,7 @@ async function runSelfHealingAiCompletion(
           omitReasoningEffort = true;
           recoveredFromUnsupportedParam = true;
 
-          await recordModelCapability(capabilityKey, {
+          void recordModelCapability(capabilityKey, {
             supportsReasoningEffort: false,
             learnedFromStatus: status,
             updatedAt: Date.now(),
@@ -303,7 +307,7 @@ async function runSelfHealingAiCompletion(
           currentTrace = 'retried-after-400';
           recoveredFromUnsupportedParam = true;
 
-          await recordModelCapability(capabilityKey, {
+          void recordModelCapability(capabilityKey, {
             supportsTemperature: false,
             learnedFromStatus: status,
             updatedAt: Date.now(),
@@ -311,10 +315,6 @@ async function runSelfHealingAiCompletion(
 
           // 1 immediate transparent retry without `temperature`
           continue;
-        }
-
-        if (status === 429) {
-          pool.markKeyRateLimited(provider.id, err.usedApiKey);
         }
 
         // Transient HTTP error (`408`, `429`, `500`, `502`, `503`, `504`): retry up to 2 times
@@ -328,7 +328,7 @@ async function runSelfHealingAiCompletion(
             transientRetriesUsed,
             retryBaseDelayMs,
           );
-          await abortableSleep(waitMs, signal);
+          await pool.waitForRetry(provider.id, waitMs, signal);
           continue;
         }
 
@@ -359,7 +359,7 @@ async function runSelfHealingAiCompletion(
             transientRetriesUsed,
             retryBaseDelayMs,
           );
-          await abortableSleep(waitMs, signal);
+          await pool.waitForRetry(provider.id, waitMs, signal);
           continue;
         }
 
@@ -391,7 +391,7 @@ async function runSelfHealingAiCompletion(
           transientRetriesUsed,
           retryBaseDelayMs,
         );
-        await abortableSleep(waitMs, signal);
+        await pool.waitForRetry(provider.id, waitMs, signal);
         continue;
       }
 
@@ -412,8 +412,76 @@ async function runSelfHealingAiCompletion(
   }
 }
 
-export async function executeBatchWithProvider(
+function queueLifetime(scene: SelfHealingAiExecutionInput['scene'], priority: number) {
+  return (scene === 'webpage' || scene === 'subtitle') && priority >= 0 && priority < 2
+    ? VIEWPORT_QUEUE_TTL_MS : undefined;
+}
+
+export function buildGateFailure(
+  err: ProviderGateError,
+  options: Pick<ExecuteBatchOptions, 'provider' | 'assistant' | 'scene' | 'stream'>,
+  timing: RequestTiming,
+  latencyMs = 0,
+): Pick<ExecuteBatchResult, 'ok' | 'diagnostic' | 'error'> {
+  const { provider } = options;
+  const diagnostic = buildDiagnosticSnapshot({
+    scene: options.scene,
+    codec: provider.protocol === 'deeplx' || provider.protocol === 'google-web'
+      ? 'single-text' : options.assistant?.codec ?? 'json-batch',
+    provider: { ...provider, resolvedEndpoint: provider.baseUrl },
+    parameters: {
+      temperatureTrace: 'omitted-default', thinkingMode: provider.thinkingPolicy.mode,
+      stream: resolveStreamEnabled(provider, options.stream),
+    },
+    kind: err.status ? 'rate-limit' : 'queue-expired',
+    httpStatus: err.status, retryable: false,
+    ...timing, latencyMs, rawError: err,
+  });
+  return {
+    ok: false, diagnostic,
+    error: {
+      code: err.status ? 'PROVIDER_COOLDOWN' : 'QUEUE_EXPIRED',
+      message: err.message, retryable: false,
+      ...(err.status ? { cooldownUntil: err.cooldownUntil, retryAfterMs: err.retryAfterMs } : {}),
+    },
+  };
+}
+
+async function executeTimed<T extends ExecuteBatchResult | ExecuteVisionResult>(
+  options: ExecuteBatchOptions | ExecuteVisionOptions,
+  empty: Pick<ExecuteBatchResult, 'items'> | Pick<ExecuteVisionResult, 'rawText'>,
+  run: (timing: RequestTiming) => Promise<T>,
+): Promise<T> {
+  const { provider, pool = defaultProviderPool, signal } = options;
+  const start = Date.now();
+  const timing: RequestTiming = {
+    attempts: 0, queueWaitMs: 0, upstreamMs: 0,
+    itemCount: 'items' in options ? options.items.length : 1,
+  };
+  try {
+    await pool.ready();
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    const open = pool.checkCircuit(provider.id);
+    if (open) throw open;
+    const result = await run(timing);
+    Object.assign(result.diagnostic, timing);
+    return result;
+  } catch (err) {
+    if (!(err instanceof ProviderGateError)) throw err;
+    const details = 'scene' in options ? options : {
+      provider, assistant: options.assistant, scene: 'image' as const,
+    };
+    return { ...empty, ...buildGateFailure(err, details, timing, Date.now() - start) } as T;
+  }
+}
+
+export function executeBatchWithProvider(options: ExecuteBatchOptions): Promise<ExecuteBatchResult> {
+  return executeTimed(options, { items: [] }, (timing) => runBatch(options, timing));
+}
+
+async function runBatch(
   options: ExecuteBatchOptions,
+  timing: RequestTiming,
 ): Promise<ExecuteBatchResult> {
   const {
     scene,
@@ -502,18 +570,17 @@ export async function executeBatchWithProvider(
       }
       attempts++;
 
-      const apiKey = pool.acquireApiKey(provider.id, provider.apiKeys);
-      const currentEndpoint =
-        provider.protocol === 'deeplx'
-          ? pool.acquireEndpoint(provider.id, deeplxEndpoints)
-          : lastEndpoint;
-      lastEndpoint = currentEndpoint;
-
+      let currentEndpoint = lastEndpoint;
       try {
         const mtResult = await pool.schedule(
           provider,
           signal,
           async () => {
+            const apiKey = pool.acquireApiKey(provider.id, provider.apiKeys);
+            if (provider.protocol === 'deeplx') {
+              currentEndpoint = pool.acquireEndpoint(provider.id, deeplxEndpoints);
+              lastEndpoint = currentEndpoint;
+            }
             if (provider.protocol === 'deeplx') {
               return executeDeepLXCall({
                 provider,
@@ -540,6 +607,8 @@ export async function executeBatchWithProvider(
             });
           },
           effectivePriority,
+          timing,
+          queueLifetime(scene, effectivePriority),
         );
 
         if (mtResult.translations.length !== items.length) {
@@ -591,17 +660,14 @@ export async function executeBatchWithProvider(
           diagnostic,
         };
       } catch (err) {
-        if (isAbortError(err) || signal?.aborted) {
+        if (err instanceof ProviderGateError || isAbortError(err) || signal?.aborted) {
           throw err;
         }
 
         if (err instanceof ProviderHttpError) {
-          if (err.status === 429) {
-            pool.markKeyRateLimited(provider.id, err.usedApiKey);
-          }
           if (
             provider.protocol === 'deeplx' &&
-            (err.status === 429 || err.status >= 500)
+            err.status >= 500
           ) {
             pool.markEndpointUnhealthy(provider.id, currentEndpoint);
           }
@@ -611,7 +677,8 @@ export async function executeBatchWithProvider(
             transientRetriesUsed < MAX_TRANSIENT_RETRIES
           ) {
             transientRetriesUsed++;
-            await abortableSleep(
+            await pool.waitForRetry(
+              provider.id,
               computeBackoffDelayMs(transientRetriesUsed, retryBaseDelayMs),
               signal,
             );
@@ -673,7 +740,8 @@ export async function executeBatchWithProvider(
 
         if (transientRetriesUsed < maxNetworkRetries) {
           transientRetriesUsed++;
-          await abortableSleep(
+          await pool.waitForRetry(
+            provider.id,
             computeBackoffDelayMs(transientRetriesUsed, retryBaseDelayMs),
             signal,
           );
@@ -787,6 +855,7 @@ export async function executeBatchWithProvider(
     : null;
 
   const execOut = await runSelfHealingAiCompletion({
+    timing,
     scene,
     codecId,
     provider,
@@ -990,8 +1059,13 @@ export async function executeBatchWithProvider(
   };
 }
 
-export async function executeVisionWithProvider(
+export function executeVisionWithProvider(options: ExecuteVisionOptions): Promise<ExecuteVisionResult> {
+  return executeTimed(options, { rawText: '' }, (timing) => runVision(options, timing));
+}
+
+async function runVision(
   options: ExecuteVisionOptions,
+  timing: RequestTiming,
 ): Promise<ExecuteVisionResult> {
   const {
     provider,
@@ -1050,13 +1124,14 @@ export async function executeVisionWithProvider(
       diagnostic,
       error: {
         code: 'VISION_UNSUPPORTED_PROTOCOL',
-        message: msg,
+        message: diagnostic.sanitizedError ?? 'Vision unsupported.',
         retryable: false,
       },
     };
   }
 
   const execOut = await runSelfHealingAiCompletion({
+    timing,
     scene: 'image',
     codecId: 'json-batch',
     provider,

@@ -169,6 +169,7 @@ async function fetchGoogleWebPayload(params: {
 
   if (!response.ok) {
     throw new ProviderHttpError({
+      retryAfter: response.headers?.get?.('Retry-After'),
       status: response.status,
       bodyText: rawBody,
       endpoint: url.toString(),

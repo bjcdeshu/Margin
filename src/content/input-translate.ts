@@ -566,7 +566,7 @@ function defaultInputTransport(
   ) {
     return streamBatchTranslation(payload, callbacks, signal);
   }
-  return requestBatchTranslation(payload);
+  return requestBatchTranslation(payload, signal);
 }
 
 interface UndoSnapshot {

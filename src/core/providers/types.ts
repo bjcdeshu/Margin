@@ -8,29 +8,29 @@ import type {
   ProviderConfig,
   RequestPriority,
   TranslationScene,
+  TranslationError,
 } from '@shared/types';
 import type { ProviderExecutionPool } from './pool';
 
 export class ProviderHttpError extends Error {
   readonly status: number;
+  readonly retryAfter?: string | null;
   readonly bodyText: string;
   readonly endpoint: string;
   readonly usedApiKey?: string;
 
   constructor(params: {
     status: number;
+    retryAfter?: string | null;
     bodyText: string;
     endpoint: string;
     usedApiKey?: string;
   }) {
-    const snippet = params.bodyText.trim().slice(0, 300);
-    super(
-      snippet
-        ? `HTTP ${params.status}: ${snippet}`
-        : `HTTP ${params.status} error from upstream provider`,
-    );
+    // Upstreams may echo entire prompts or credentials. Only the retry classifier reads the body.
+    super(`HTTP ${params.status} error from upstream provider`);
     this.name = 'ProviderHttpError';
     this.status = params.status;
+    this.retryAfter = params.retryAfter;
     this.bodyText = params.bodyText;
     this.endpoint = params.endpoint;
     this.usedApiKey = params.usedApiKey;
@@ -133,11 +133,7 @@ export interface ExecuteBatchResult {
   ok: boolean;
   items: BatchItemOutput[];
   diagnostic: DiagnosticSnapshot;
-  error?: {
-    code: string;
-    message: string;
-    retryable: boolean;
-  };
+  error?: TranslationError;
 }
 
 export interface ExecuteVisionOptions extends ProviderRuntimeEnv {
@@ -152,9 +148,5 @@ export interface ExecuteVisionResult {
   ok: boolean;
   rawText: string;
   diagnostic: DiagnosticSnapshot;
-  error?: {
-    code: string;
-    message: string;
-    retryable: boolean;
-  };
+  error?: TranslationError;
 }

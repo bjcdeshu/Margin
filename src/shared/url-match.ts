@@ -4,8 +4,36 @@ import type {
   UrlPatternConfig,
 } from './types';
 
-function escapeRegexChar(ch: string): string {
-  return ch.replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+// Match anchored ends once, then locate intermediate literals in order using
+// KMP. Each character is scanned a bounded number of times, even for repeated
+// prefixes such as *aaaaab*aaaaab*. No user pattern is compiled as a regex.
+function matchComponent(value: string, pattern: string): boolean {
+  const parts = pattern.split('*');
+  if (parts.length === 1) return value === pattern;
+  const prefix = parts[0];
+  const suffix = parts[parts.length - 1];
+  if (!value.startsWith(prefix) || !value.endsWith(suffix)) return false;
+  let pos = prefix.length;
+  const end = value.length - suffix.length;
+  if (pos > end) return false;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const word = parts[i];
+    if (!word) continue;
+    const failure = new Uint32Array(word.length);
+    for (let j = 1, n = 0; j < word.length; j++) {
+      while (n && word[j] !== word[n]) n = failure[n - 1];
+      if (word[j] === word[n]) n++;
+      failure[j] = n;
+    }
+    let matched = 0;
+    while (pos < end && matched < word.length) {
+      const ch = value[pos++];
+      while (matched && ch !== word[matched]) matched = failure[matched - 1];
+      if (ch === word[matched]) matched++;
+    }
+    if (matched !== word.length) return false;
+  }
+  return true;
 }
 
 function splitAuthorityHostAndPort(authority: string): {
@@ -33,88 +61,45 @@ function splitAuthorityHostAndPort(authority: string): {
   };
 }
 
-export function globToRegExp(pattern: string): RegExp | null {
-  const trimmed = String(pattern ?? '').trim();
-  if (!trimmed) return null;
-  if (trimmed === '<all_urls>' || trimmed === '*://*/*' || trimmed === '*') {
-    return /^https?:\/\/.+/i;
-  }
-
-  let schemeRe = 'https?';
-  let rest = trimmed;
-  let isBareHostShorthand = false;
-
-  const schemeIdx = trimmed.indexOf('://');
-  if (schemeIdx !== -1) {
-    const rawScheme = trimmed.slice(0, schemeIdx);
-    rest = trimmed.slice(schemeIdx + 3);
-    schemeRe =
-      rawScheme === '*'
-        ? 'https?'
-        : rawScheme
-            .split('*')
-            .map(escapeRegexChar)
-            .join('[a-zA-Z0-9+.-]*');
-  } else {
-    isBareHostShorthand = !/[/?#]/.test(rest);
-  }
-
-  const pathStartIdx = rest.search(/[/?#]/);
-  const authority = pathStartIdx === -1 ? rest : rest.slice(0, pathStartIdx);
-  const pathAndQuery = pathStartIdx === -1 ? '' : rest.slice(pathStartIdx);
-
-  try {
-    if (!authority) {
-      const pathRe = pathAndQuery.split('*').map(escapeRegexChar).join('.*');
-      return new RegExp(`^${schemeRe}:\\/\\/${pathRe}$`, 'i');
-    }
-
-    const { hostPat, portPat } = splitAuthorityHostAndPort(authority);
-    let hostRe: string;
-    if (hostPat === '*') {
-      hostRe = '[^/:?#@]+';
-    } else if (hostPat.startsWith('*.')) {
-      const subBase = hostPat
-        .slice(2)
-        .split('*')
-        .map(escapeRegexChar)
-        .join('[^/:?#@]*');
-      hostRe = `(?:[^/:?#@]+\\.)?${subBase}`;
-    } else {
-      const exactHost = hostPat
-        .split('*')
-        .map(escapeRegexChar)
-        .join('[^/:?#@]*');
-      hostRe =
-        isBareHostShorthand && !hostPat.includes('*')
-          ? `(?:[^/:?#@]+\\.)?${exactHost}`
-          : exactHost;
-    }
-
-    const portRe =
-      portPat !== null
-        ? `:${portPat.split('*').map(escapeRegexChar).join('\\d*')}`
-        : '(?::\\d+)?';
-
-    let tailRe: string;
-    if (pathStartIdx === -1) {
-      tailRe = '(?:[/?#].*)?$';
-    } else if (pathAndQuery === '/*') {
-      tailRe = '(?:\\/.*)?$';
-    } else {
-      tailRe = `${pathAndQuery.split('*').map(escapeRegexChar).join('.*')}$`;
-    }
-
-    return new RegExp(`^${schemeRe}:\\/\\/${hostRe}${portRe}${tailRe}`, 'i');
-  } catch {
-    return null;
-  }
+function splitUrl(value: string) {
+  const sep = value.indexOf('://');
+  const hasScheme = sep >= 0 && !/[/?#]/.test(value.slice(0, sep));
+  const scheme = hasScheme ? value.slice(0, sep) : '';
+  const rest = hasScheme ? value.slice(sep + 3) : value;
+  const idx = rest.search(/[/?#]/);
+  const authority = idx < 0 ? rest : rest.slice(0, idx);
+  return {
+    scheme, authority, tail: idx < 0 ? '' : rest.slice(idx),
+    ...splitAuthorityHostAndPort(authority),
+  };
 }
 
 export function matchesUrlGlob(url: string, pattern: string): boolean {
   if (!url || !pattern) return false;
-  const re = globToRegExp(pattern);
-  return re ? re.test(url) : false;
+  const glob = pattern.trim().toLowerCase();
+  if (!glob) return false;
+  let input: URL;
+  try {
+    input = new URL(url);
+  } catch {
+    return false;
+  }
+  const scheme = input.protocol.slice(0, -1);
+  const host = input.hostname;
+  const http = scheme === 'https' || scheme === 'http';
+  if (glob === '<all_urls>' || glob === '*' || glob === '*://*/*') return http && !!host;
+  const rule = splitUrl(glob);
+  const matchesScheme = !rule.scheme || rule.scheme === '*'
+    ? http : matchComponent(scheme, rule.scheme);
+  if (!matchesScheme) return false;
+  if (rule.portPat !== null && (!input.port || !matchComponent(input.port, rule.portPat))) return false;
+
+  const subdomains = rule.hostPat.startsWith('*.') ||
+    (!rule.scheme && !rule.tail && !rule.hostPat.includes('*'));
+  const base = rule.hostPat.startsWith('*.') ? rule.hostPat.slice(2) : rule.hostPat;
+  if (!host && rule.authority) return false;
+  if (!matchComponent(host, base) && !(subdomains && matchComponent(host, '*.' + base))) return false;
+  return !rule.tail || matchComponent((input.pathname + input.search + input.hash).toLowerCase(), rule.tail);
 }
 
 export function matchesAnyUrlGlob(url: string, patterns: readonly string[]): boolean {

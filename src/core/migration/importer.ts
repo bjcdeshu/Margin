@@ -704,6 +704,7 @@ function resolveLegacyProviderTemperature(
 function resolveLegacyThinkingPolicy(rawSvc: Record<string, unknown>): ThinkingPolicy {
   if (isPlainObject(rawSvc.thinkingPolicy)) {
     const mode = rawSvc.thinkingPolicy.mode;
+    if (mode === 'low') return { mode };
     if (mode === 'disabled') return { mode: 'disabled' };
     if (mode === 'enabled') {
       const budget = toPositiveInt(rawSvc.thinkingPolicy.budgetTokens, 0);

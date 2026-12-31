@@ -403,7 +403,7 @@ export function planSubtitleBatches(params: {
   };
 }
 
-type CueDispatchStatus = 'pending' | 'repair' | 'inflight' | 'done' | 'failed';
+type CueDispatchStatus = 'deferred' | 'pending' | 'repair' | 'inflight' | 'done' | 'failed';
 
 function inferJapaneseTrack(cues: readonly SubtitleCue[]): string {
   let total = 0;
@@ -440,12 +440,15 @@ export class SubtitleBatchScheduler {
     maxCharsPerBatch: DEFAULT_SUBTITLE_MAX_CHARS,
   };
 
+  private cooldownUntil = 0;
+  private wakeTimer?: ReturnType<typeof setTimeout>;
   private sessionId = 0;
   private videoKey = '';
   private sourceLangHint = '';
   private cues: SubtitleCue[] = [];
   private statuses: CueDispatchStatus[] = [];
   private failureCounts: number[] = [];
+  private readonly rescheduled = new Set<number>();
   private playheadMs = 0;
   private dispatchGateOpen = true;
   private abortController: AbortController = new AbortController();
@@ -491,6 +494,11 @@ export class SubtitleBatchScheduler {
         DEFAULT_SUBTITLE_MAX_CHARS,
     };
 
+    if (this.config.providerId !== prevProviderId) {
+      this.cooldownUntil = 0;
+      clearTimeout(this.wakeTimer);
+      this.wakeTimer = undefined;
+    }
     // If target language or provider changed mid-video, re-translate current cues
     if (
       this.cues.length > 0 &&
@@ -517,6 +525,7 @@ export class SubtitleBatchScheduler {
     this.cues = cues.map((c) => this.copyCue(c));
     this.statuses = this.cues.map((c) => (c.trans ? 'done' : 'pending'));
     this.failureCounts = this.cues.map(() => 0);
+    this.rescheduled.clear();
     this.playheadMs = Math.max(0, Number.isFinite(initialTimeMs) ? initialTimeMs : 0);
     this.pump();
   }
@@ -613,7 +622,7 @@ export class SubtitleBatchScheduler {
       for (let i = 0; i < this.statuses.length; i += 1) {
         const cue = this.cues[i];
         if (
-          this.statuses[i] === 'failed' &&
+          (this.statuses[i] === 'failed' || this.statuses[i] === 'deferred') &&
           cue &&
           !cue.trans &&
           (this.failureCounts[i] ?? 0) <= this.maxCueRetries &&
@@ -624,6 +633,7 @@ export class SubtitleBatchScheduler {
             lookaheadMs,
           )
         ) {
+          this.rescheduled.delete(i);
           this.statuses[i] = 'pending';
         }
       }
@@ -632,6 +642,8 @@ export class SubtitleBatchScheduler {
   }
 
   public cancelAll(): void {
+    clearTimeout(this.wakeTimer);
+    this.wakeTimer = undefined;
     this.sessionId += 1;
     this.abortController.abort();
     this.abortController = new AbortController();
@@ -685,15 +697,57 @@ export class SubtitleBatchScheduler {
     const excluded = new Set<number>();
     for (let i = 0; i < this.statuses.length; i += 1) {
       const st = this.statuses[i];
-      if (st === 'inflight' || st === 'done' || st === 'failed') {
+      if (st !== 'pending' && st !== 'repair') {
         excluded.add(i);
       }
     }
     return excluded;
   }
 
+  private handleQueueExpiry(error: unknown, indices: readonly number[]): boolean {
+    if ((error as TranslateBatchResponse['error'])?.code !== 'QUEUE_EXPIRED') return false;
+    // No upstream failure occurred. Replan once at the current playhead, then
+    // defer to a seek so a saturated provider can't cause a retry loop.
+    for (const idx of indices) {
+      const cue = this.cues[idx];
+      if (cue.trans) {
+        this.statuses[idx] = 'done';
+      } else if (cue.tStartMs + cue.dDurationMs < this.playheadMs - SUBTITLE_IMMEDIATE_LOOKBEHIND_MS ||
+                 this.rescheduled.has(idx)) {
+        this.statuses[idx] = 'deferred';
+      } else {
+        this.rescheduled.add(idx);
+        this.statuses[idx] = 'pending';
+      }
+    }
+    return true;
+  }
+
+  private pauseForCooldown(error: unknown): boolean {
+    const info = error as TranslateBatchResponse['error'];
+    if (info?.code !== 'PROVIDER_COOLDOWN') return false;
+    const now = Date.now();
+    const delay = info.cooldownUntil ? info.cooldownUntil - now : info.retryAfterMs;
+    this.cooldownUntil = now + Math.max(1, Math.min(300_000, delay || 90_000));
+    // Restore outstanding slots without spending a repair attempt. Persist the
+    // deadline across track replacement, but never wake a cancelled session.
+    this.cancelAll();
+    this.pump();
+    return true;
+  }
+
   private pump(): void {
     if (!this.dispatchGateOpen || this.cues.length === 0) {
+      this.checkIdle();
+      return;
+    }
+
+    const wait = this.cooldownUntil - Date.now();
+    if (wait > 0) {
+      this.wakeTimer ??= setTimeout(() => {
+        this.wakeTimer = undefined;
+        this.pump();
+      }, wait);
       this.checkIdle();
       return;
     }
@@ -780,6 +834,7 @@ export class SubtitleBatchScheduler {
       this.inflightLookahead += 1;
     }
 
+    built.request.priority = priority === 'immediate' ? 0 : 1;
     void this.translateBatch(built.request, signal)
       .then((response) => {
         if (activeSession !== this.sessionId || signal.aborted) return;
@@ -790,6 +845,15 @@ export class SubtitleBatchScheduler {
           built.idToCueIndex,
           built.request.toLang,
         );
+        if (!response.ok && this.handleQueueExpiry(response.error, built.cueIndices)) {
+          if (updated.length) this.onCuesUpdated?.(updated, this.cues);
+          return;
+        }
+        if (!response.ok && this.pauseForCooldown(response.error)) {
+          this.onBatchError?.(response.error, built.cueIndices.filter(idx => !this.cues[idx]?.trans));
+          if (updated.length) this.onCuesUpdated?.(updated, this.cues);
+          return;
+        }
         const updatedSet = new Set(updated);
 
         for (const idx of built.cueIndices) {
@@ -818,6 +882,7 @@ export class SubtitleBatchScheduler {
       })
       .catch((err: unknown) => {
         if (activeSession !== this.sessionId || signal.aborted) return;
+        if (this.handleQueueExpiry(err, built.cueIndices) || this.pauseForCooldown(err)) return;
         for (const idx of built.cueIndices) {
           this.failureCounts[idx] = (this.failureCounts[idx] ?? 0) + 1;
           this.statuses[idx] = 'failed';

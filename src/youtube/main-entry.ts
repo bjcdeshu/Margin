@@ -1,3 +1,4 @@
+import { createBridgeNonce, validYoutubeMessage } from './bridge';
 import { BRAND } from '@shared/brand';
 import type {
   SubtitleSettings,
@@ -603,6 +604,7 @@ export function createYoutubeMainController(
   options: YoutubeMainControllerOptions = {},
 ): YoutubeMainController {
   const win = options.hostWindow ?? window;
+  let bridgeNonce = createBridgeNonce();
   const doc = options.hostDocument ?? document;
   const rawOriginalFetch = win.fetch;
   const originalFetchRef: typeof fetch | undefined =
@@ -667,7 +669,7 @@ export function createYoutubeMainController(
 
   function postBridgeMessage(msg: YoutubeExtendedBridgeMessage): void {
     try {
-      win.postMessage(msg, '*');
+      win.postMessage({ ...msg, nonce: bridgeNonce }, win.location.origin);
     } catch {
       // Ignore detached window postMessage errors
     }
@@ -2955,6 +2957,7 @@ export function createYoutubeMainController(
           });
           return;
         }
+        if (!ev.isTrusted) return;
         subtitlesEnabled = !subtitlesEnabled;
         if (!subtitlesEnabled) cancelTranscriptRecovery();
         syncPlayerButtons();
@@ -3229,17 +3232,8 @@ export function createYoutubeMainController(
     scheduleTrackedTimeout(scheduleScan, 450);
   }
 
-  function isSameWindowMessage(event: MessageEvent): boolean {
-    if (!event.source || event.source === win) return true;
-    try {
-      return (event.source as Window).document === doc;
-    } catch {
-      return false;
-    }
-  }
-
   function handleWindowMessage(event: MessageEvent): void {
-    if (destroyed || !isSameWindowMessage(event)) return;
+    if (destroyed || !validYoutubeMessage(event, win, BRAND.ytBridgeSourceIsolated, bridgeNonce)) return;
     const data = event.data as Partial<YoutubeMainBridgeMessage> | null;
     if (!data || typeof data !== 'object') return;
     if (data.source !== BRAND.ytBridgeSourceIsolated) return;
@@ -3281,6 +3275,8 @@ export function createYoutubeMainController(
     }
 
     if (data.type === 'subtitle-config-update' && data.settings) {
+      if (activeIsolatedInstanceId && bridgeNonce !== event.data.nonce) return;
+      bridgeNonce = event.data.nonce;
       isolatedInvalidated = false;
       if (data.instanceId) {
         activeIsolatedInstanceId = data.instanceId;
@@ -3361,6 +3357,8 @@ export function createYoutubeMainController(
 
   function refresh(): void {
     if (destroyed) return;
+    activeIsolatedInstanceId = '';
+    postBridgeMessage({ source: BRAND.ytBridgeSourceMain, type: 'main-controller-ready' });
     const nextVid =
       extractYoutubeVideoId(win.location?.href ?? '') ||
       (isPlaybackPage() ? resolveActiveYoutubeVideoId() : '');

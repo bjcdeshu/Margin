@@ -40,7 +40,13 @@ export async function sendRuntimeMessage<TResponse>(
 
 export function requestBatchTranslation(
   payload: TranslateBatchRequest,
+  signal?: AbortSignal,
 ): Promise<TranslateBatchResponse> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  if (signal && typeof globalThis.chrome?.runtime?.connect === 'function') {
+    // A port carries cancellation even when the upstream protocol is non-streaming.
+    return streamBatchTranslation(payload, {}, signal, false);
+  }
   return sendRuntimeMessage<TranslateBatchResponse>({
     type: 'margin:translate-batch',
     payload,
@@ -112,6 +118,7 @@ export function streamBatchTranslation(
   payload: TranslateBatchRequest,
   callbacks: StreamBatchCallbacks = {},
   signal?: AbortSignal,
+  stream = true,
 ): Promise<TranslateBatchResponse> {
   if (typeof globalThis.chrome === 'undefined' || !chrome.runtime?.connect) {
     return requestBatchTranslation(payload);
@@ -169,7 +176,7 @@ export function streamBatchTranslation(
       } else if (msg.type === 'error' && msg.requestId === payload.requestId) {
         settled = true;
         cleanup();
-        reject(new Error(msg.error.message));
+        reject(Object.assign(new Error(msg.error.message), msg.error, { diagnostic: msg.diagnostic }));
       }
     });
 
@@ -182,7 +189,7 @@ export function streamBatchTranslation(
       }
     });
 
-    const startMsg: TranslateStreamPortMessage = { type: 'start', payload };
+    const startMsg: TranslateStreamPortMessage = { type: 'start', payload, ...(!stream ? { stream } : {}) };
     port.postMessage(startMsg);
   });
 }

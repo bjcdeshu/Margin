@@ -161,6 +161,7 @@ export async function executeAnthropicMessagesCall(
         await scope.race(response.arrayBuffer()),
       );
       throw new ProviderHttpError({
+        retryAfter: response.headers?.get?.('Retry-After'),
         status: response.status,
         bodyText: errorText,
         endpoint,

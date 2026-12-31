@@ -197,6 +197,36 @@ describe('Quiet Paper 6-Tab Settings Studio (OptionsApp)', () => {
     }
   });
 
+  it('saves explicit low effort and an optional backup, excluding the selected provider', async () => {
+    const cfg = createDefaultMarginConfig();
+    cfg.providers.primary = {
+      ...cfg.providers['google-free'], id: 'primary', protocol: 'openai-chat',
+      preset: 'custom', baseUrl: 'https://example.test/v1', model: 'kimi-k3.2-flash',
+    };
+    cfg.routing.webpage = 'primary';
+    cfg.providerOrder = ['primary', 'google-free'];
+    await saveMarginConfig(cfg);
+    await act(async () => { render(<OptionsApp initialTab="providers" />, container); });
+    await flushMicrotasks();
+    const backup = container.querySelector<HTMLSelectElement>('select[aria-label="备用渠道"]')!;
+    expect(Array.from(backup.options, opt => opt.value)).toEqual(['', 'google-free']);
+    await act(async () => {
+      backup.value = 'google-free';
+      backup.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const low = Array.from(container.querySelectorAll('button')).find(btn => btn.textContent === '低强度推理 (low)');
+    await act(async () => { low!.click(); });
+    expect(low?.getAttribute('aria-checked')).toBe('true');
+    expect(container.textContent).toContain('低强度推理 · SSE');
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="options-save-btn"]')!.click();
+    });
+    await flushMicrotasks();
+    expect((await getMarginConfig()).providers.primary).toMatchObject({
+      fallbackProviderId: 'google-free', thinkingPolicy: { mode: 'low' },
+    });
+  });
+
   it('renders live effective temperature preview badge across reasoning models, standard chat models, and 400 cache', async () => {
     const cfg = createDefaultMarginConfig();
     cfg.providers['openai-bytb6BIB'] = {
@@ -879,7 +909,7 @@ describe('Quiet Paper 6-Tab Settings Studio (OptionsApp)', () => {
     expect(container.querySelector('[data-testid="import-audit-summary"]')).not.toBeNull();
   });
 
-  it('renders v2.4.1 studio badge, triggers save on Ctrl+S, and keeps env macro disclosure collapsed by default in PromptsGlossaryTab', async () => {
+  it('renders v2.4.2 studio badge, triggers save on Ctrl+S, and keeps env macro disclosure collapsed by default in PromptsGlossaryTab', async () => {
     await saveMarginConfig(createDefaultMarginConfig());
 
     await act(async () => {
@@ -887,9 +917,9 @@ describe('Quiet Paper 6-Tab Settings Studio (OptionsApp)', () => {
     });
     await flushMicrotasks();
 
-    // 1. Studio footer displays v2.4.1 badge & keyboard shortcut hint
+    // 1. Studio footer displays v2.4.2 badge & keyboard shortcut hint
     const footerVersion = container.querySelector('.mp-nav-footer .mp-pill--mono');
-    expect(footerVersion?.textContent).toBe('v2.4.1');
+    expect(footerVersion?.textContent).toBe('v2.4.2');
     const saveBtn = container.querySelector(
       '[data-testid="options-save-btn"]',
     ) as HTMLButtonElement;

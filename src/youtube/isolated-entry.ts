@@ -1,3 +1,4 @@
+import { createBridgeNonce, validYoutubeMessage } from './bridge';
 import { BRAND } from '@shared/brand';
 import { createDefaultMarginConfig } from '@shared/constants';
 import {
@@ -68,6 +69,7 @@ import {
   normalizeSubtitleTargetLang,
   normalizeTranslationTint,
   PIP_CLEAR_DELAY_MS,
+  SUBTITLE_TOGGLE_BUTTON_ID,
   readLocalYoutubeCaptionTheme,
   resolveEffectiveTranslationScale,
   resolveRenderedCueLines,
@@ -241,7 +243,7 @@ export function createSubtitleIsolatedController(
       if (signal.aborted) {
         throw new DOMException('Aborted', 'AbortError');
       }
-      return requestBatchTranslation(req);
+      return requestBatchTranslation(req, signal);
     });
 
   const instanceId = nextIsolatedInstanceId();
@@ -317,6 +319,7 @@ export function createSubtitleIsolatedController(
   } | null = null;
 
   const isYoutube = isYoutubeHostname(win.location?.hostname ?? '');
+  const bridgeNonce = isYoutube ? createBridgeNonce() : '';
   let hasReceivedMainThemeBridge = false;
   let currentNativeTheme: YoutubeNativeCaptionTheme = isYoutube
     ? readLocalYoutubeCaptionTheme(win, doc)
@@ -449,7 +452,7 @@ export function createSubtitleIsolatedController(
   function postToYoutubeMain(msg: YoutubeIsolatedToMainMessage): void {
     if (!isYoutube) return;
     try {
-      win.postMessage(msg, '*');
+      win.postMessage({ ...msg, nonce: bridgeNonce }, win.location.origin);
     } catch {
       // Ignore postMessage on detached window
     }
@@ -1262,15 +1265,6 @@ export function createSubtitleIsolatedController(
     });
   }
 
-  function isSameWindowMessage(event: MessageEvent): boolean {
-    if (!event.source || event.source === win) return true;
-    try {
-      return (event.source as Window).document === doc;
-    } catch {
-      return false;
-    }
-  }
-
   function resolveActiveYoutubePageVideoId(): string {
     return (
       extractYoutubeVideoId(win.location?.href ?? '') ||
@@ -1509,7 +1503,7 @@ export function createSubtitleIsolatedController(
   }
 
   function handleYoutubeBridgeMessage(event: MessageEvent): void {
-    if (destroyed || !isYoutube || !isSameWindowMessage(event)) return;
+    if (destroyed || !isYoutube || !validYoutubeMessage(event, win, BRAND.ytBridgeSourceMain, bridgeNonce)) return;
     if (!isExtensionContextValid(hadRuntimeIdAtStart)) {
       destroy({ contextInvalidated: true });
       return;
@@ -1535,32 +1529,8 @@ export function createSubtitleIsolatedController(
       return;
     }
 
-    if (msg.type === 'subtitle-toggle-request') {
-      const nextEnabled = Boolean(msg.enabled);
-      sessionEnabledOverride = nextEnabled;
-      void updateMarginConfig((draft) => {
-        draft.subtitles.youtubeAutoEnable = nextEnabled;
-      }).catch(() => {});
-
-      syncYoutubeDispatchGate();
-      broadcastSubtitleConfig();
-      if (!scheduler.isDispatchGateOpen()) {
-        refreshActiveCueFromPlayhead();
-      } else {
-        const activeVid = resolveActiveYoutubePageVideoId();
-        if (scheduler.getCues().length === 0 && activeVid) {
-          postToYoutubeMain({
-            source: BRAND.ytBridgeSourceIsolated,
-            type: 'request-active-captions',
-            videoId: activeVid,
-          });
-        }
-        scheduler.updatePlayhead(currentPlayheadMs);
-        refreshActiveCueFromPlayhead();
-      }
-      return;
-    }
-
+    // Toggle notifications carry no authority, even with the current nonce.
+    // The isolated click handler and extension settings own the dispatch gate.
     if (msg.type === 'playhead-tick') {
       if (typeof msg.currentTimeMs !== 'number') return;
       const activePageVideoId = resolveActiveYoutubePageVideoId();
@@ -2648,6 +2618,19 @@ export function createSubtitleIsolatedController(
       return;
     }
     const target = event.target as HTMLElement | null;
+    if (configLoaded && event.isTrusted && event.type === 'click' && target instanceof Element &&
+        target.closest('#movie_player .ytp-right-controls button#' + SUBTITLE_TOGGLE_BUTTON_ID)) {
+      const enabled = !(sessionEnabledOverride ?? config.subtitles.youtubeAutoEnable);
+      sessionEnabledOverride = enabled;
+      syncYoutubeDispatchGate();
+      broadcastSubtitleConfig();
+      if (scheduler.isDispatchGateOpen()) scheduler.updatePlayhead(currentPlayheadMs);
+      refreshActiveCueFromPlayhead();
+      void updateMarginConfig((draft) => {
+        draft.subtitles.youtubeAutoEnable = enabled;
+      }).catch(() => {});
+      return;
+    }
     if (
       target &&
       typeof target.closest === 'function' &&
@@ -2754,39 +2737,47 @@ export function createSubtitleIsolatedController(
         unbindHtml5Video();
       }
       broadcastSubtitleConfig();
-      if (!isYoutube && isSubtitlesEnabledForSite()) {
-        scheduleArbitration(true);
-      }
+      if (!isYoutube) syncHtml5Activation();
       refreshActiveCueFromPlayhead();
     });
 
-    playheadPollTimer = setInterval(tickActiveVideoPlayhead, 100);
-
-    if (!isYoutube) {
-      attachHtml5DocumentListeners();
-      const startHtml5Scan = () => {
-        if (destroyed) return;
-        scheduleArbitration(true);
-        if (!domObserver && doc.documentElement) {
-          domObserver = new MutationObserver(() => {
-            if (boundHtml5Video && !boundHtml5Video.isConnected) {
-              unbindHtml5Video();
-            }
-            scheduleArbitration(false);
-          });
-          domObserver.observe(doc.documentElement, {
-            childList: true,
-            subtree: true,
-          });
-        }
-      };
-
-      if (doc.readyState === 'loading') {
-        doc.addEventListener('DOMContentLoaded', startHtml5Scan, { once: true });
-      } else {
-        startHtml5Scan();
-      }
+    if (isYoutube) {
+      playheadPollTimer = setInterval(tickActiveVideoPlayhead, 100);
+      return;
     }
+
+    // document_start can precede even the document element. Inspect added
+    // subtrees only, without running player arbitration on unrelated DOM churn.
+    domObserver = new MutationObserver(records => {
+      if (destroyed) return;
+      const changed = records.some(record =>
+        [record.addedNodes, record.removedNodes].some(nodes => Array.from(nodes).some(
+          node => node instanceof Element && (node.tagName === 'VIDEO' || node.querySelector('video')),
+        )),
+      );
+      if (changed || (boundHtml5Video && !boundHtml5Video.isConnected)) syncHtml5Activation();
+      else if (playheadPollTimer !== null) scheduleArbitration(false);
+    });
+    domObserver.observe(doc, { childList: true, subtree: true });
+    syncHtml5Activation();
+  }
+
+  function syncHtml5Activation(): void {
+    if (destroyed || isYoutube) return;
+    if (!doc.querySelector('video') || !isSubtitlesEnabledForSite()) {
+      if (playheadPollTimer !== null) clearInterval(playheadPollTimer);
+      playheadPollTimer = null;
+      if (arbitrationTimer !== null) clearTimeout(arbitrationTimer);
+      arbitrationTimer = null;
+      detachHtml5DocListeners?.();
+      detachHtml5DocListeners = null;
+      if (boundHtml5Video) unbindHtml5Video();
+      return;
+    }
+    if (boundHtml5Video && !boundHtml5Video.isConnected) unbindHtml5Video();
+    attachHtml5DocumentListeners();
+    playheadPollTimer ??= setInterval(tickActiveVideoPlayhead, 100);
+    scheduleArbitration(true);
   }
 
   function destroy(cleanupOptions: { contextInvalidated?: boolean } = {}): void {

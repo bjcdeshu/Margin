@@ -7,6 +7,8 @@ import {
   resolveEffectiveGlossary,
 } from '@core/prompts';
 import {
+  buildGateFailure,
+  defaultProviderPool,
   executeBatchWithProvider,
   executeVisionWithProvider,
   type ExecuteBatchResult,
@@ -129,16 +131,6 @@ export function resetRouterTransientStateForTests(): void {
   inFlightStreamListeners.clear();
   inFlightRecords.clear();
   lastWarmupByOrigin.clear();
-}
-
-async function safeAppendDiagnosticSnapshot(
-  snapshot: DiagnosticSnapshot,
-): Promise<void> {
-  try {
-    await appendDiagnosticSnapshot(snapshot);
-  } catch {
-    // Best-effort telemetry: never fail live translations due to storage quota errors
-  }
 }
 
 function createSharedBatchAbort(): SharedBatchAbort {
@@ -288,21 +280,61 @@ function buildMissingProviderBatchResponse(
     diagnostic,
     error: {
       code: errorCode,
-      message: msg,
+      message: diagnostic.sanitizedError ?? errorCode,
       retryable: false,
     },
   };
+}
+
+function nextBackup(
+  response: TranslateBatchResponse | TranslateImageResponse,
+  config: MarginConfig,
+  visited: Set<string>,
+): ProviderConfig | undefined {
+  visited.add(response.providerId);
+  const code = response.error?.code;
+  if (!code || !/^(?:PROVIDER_COOLDOWN|NETWORK_ERROR|HTTP_(?:408|429|5\d\d))$/.test(code)) return;
+  const id = config.providers[response.providerId]?.fallbackProviderId;
+  const next = id && !visited.has(id) ? config.providers[id] : undefined;
+  return next?.enabled ? next : undefined;
+}
+
+interface BatchStreamCallbacks {
+  stream: boolean;
+  onDelta?: (delta: string) => void;
+  onItemReady?: (item: BatchItemOutput) => void;
 }
 
 export async function handleTranslateBatch(
   request: TranslateBatchRequest,
   config: MarginConfig,
   env: BackgroundRouterEnv = {},
-  streamCallbacks?: {
-    stream: boolean;
-    onDelta?: (delta: string) => void;
-    onItemReady?: (item: BatchItemOutput) => void;
-  },
+  streamCallbacks?: BatchStreamCallbacks,
+): Promise<TranslateBatchResponse> {
+  const visited = new Set<string>();
+  const completed = new Map<number, BatchItemOutput>();
+  let current = request;
+  // Re-enter routing so backups use their own endpoint, prompt, codec and cache keys.
+  while (true) {
+    const result = await translateOnProvider(current, config, env, streamCallbacks);
+    for (const item of result.items) if (!item.partial) completed.set(item.id, item);
+    // Never concatenate two providers' partial output into a single stream.
+    const next = !result.ok && result.diagnostic.firstDeltaMs === undefined &&
+      request.scene !== 'service-test' && !env.signal?.aborted
+      ? nextBackup(result, config, visited) : undefined;
+    if (!next) {
+      if (current === request) return result;
+      return { ...result, items: request.items.flatMap(item => completed.get(item.id) ?? []) };
+    }
+    current = { ...request, providerId: next.id, items: request.items.filter(item => !completed.has(item.id)) };
+  }
+}
+
+async function translateOnProvider(
+  request: TranslateBatchRequest,
+  config: MarginConfig,
+  env: BackgroundRouterEnv = {},
+  streamCallbacks?: BatchStreamCallbacks,
 ): Promise<TranslateBatchResponse> {
   if (request.providerId && request.scene !== 'service-test') {
     const explicit = config.providers[request.providerId];
@@ -312,7 +344,7 @@ export async function handleTranslateBatch(
         request.providerId,
         explicit ? 'PROVIDER_DISABLED' : 'PROVIDER_NOT_FOUND',
       );
-      await safeAppendDiagnosticSnapshot(missingResp.diagnostic);
+      void appendDiagnosticSnapshot(missingResp.diagnostic);
       return missingResp;
     }
   }
@@ -330,7 +362,7 @@ export async function handleTranslateBatch(
       providerId,
       provider ? 'PROVIDER_DISABLED' : 'PROVIDER_NOT_FOUND',
     );
-    await safeAppendDiagnosticSnapshot(missingResp.diagnostic);
+    void appendDiagnosticSnapshot(missingResp.diagnostic);
     return missingResp;
   }
 
@@ -364,6 +396,8 @@ export async function handleTranslateBatch(
       : resolveEndpointForProvider(provider);
 
   const cache = env.translationCache ?? backgroundTranslationCache;
+  const pool = env.pool ?? defaultProviderPool;
+  await pool.ready();
   const useCache = shouldUseTranslationCache(request.scene);
   const acceptable = (item: BatchItemInput, trans: string) =>
     request.scene !== 'subtitle' || isUsableSubtitleTranslation(item.text, trans, request.toLang);
@@ -406,7 +440,7 @@ export async function handleTranslateBatch(
       signal: env.signal,
     });
 
-    await safeAppendDiagnosticSnapshot(directResult.diagnostic);
+    void appendDiagnosticSnapshot(directResult.diagnostic);
 
     if (!directResult.ok) {
       return {
@@ -464,7 +498,10 @@ export async function handleTranslateBatch(
   }
 
   // 1. L1 + IndexedDB cache lookup
-  const hitsMap = await raceWithAbort(cache.getMany(requestedKeys), env.signal);
+  // When open, still serve synchronous L1 hits, without touching IndexedDB.
+  const hitsMap = pool.checkCircuit(provider.id)
+    ? new Map(requestedKeys.map(key => [key, cache.get(key)]))
+    : await raceWithAbort(cache.getMany(requestedKeys), env.signal);
   const missGroupsByKey = new Map<string, BatchItemInput[]>();
 
   for (const item of request.items) {
@@ -507,8 +544,11 @@ export async function handleTranslateBatch(
       httpStatus: 200,
       kind: 'ok',
       retryable: false,
-      attempts: 1,
+      attempts: 0,
       latencyMs: 0,
+      itemCount: request.items.length,
+      queueWaitMs: 0,
+      upstreamMs: 0,
       knownSecrets: provider.apiKeys,
     });
 
@@ -517,7 +557,8 @@ export async function handleTranslateBatch(
     .filter((it): it is BatchItemOutput => it !== undefined && !it.partial);
   // Keep the upstream error for retry policy, but don't discard independent
   // cache hits or completed singleflight neighbors on the subtitle timeline.
-  const itemsOnFailure = () => request.scene === 'subtitle' ? orderedItems() : [];
+  const itemsOnFailure = () =>
+    request.scene === 'subtitle' || provider.fallbackProviderId ? orderedItems() : [];
 
   if (missGroupsByKey.size === 0) {
     return {
@@ -527,6 +568,17 @@ export async function handleTranslateBatch(
       model: provider.model,
       items: orderedItems(),
       diagnostic: buildSyntheticSuccessDiagnostic(),
+    };
+  }
+
+  // Do not subscribe to older active streams once another call has opened the circuit.
+  const open = pool.checkCircuit(provider.id);
+  if (open) {
+    const failure = buildGateFailure(open, {
+      provider, assistant, scene: request.scene, stream: streamCallbacks?.stream,
+    }, { attempts: 0, queueWaitMs: 0, upstreamMs: 0, itemCount: missGroupsByKey.size });
+    return {
+      ...failure, requestId: request.requestId, providerId, model: provider.model, items: orderedItems(),
     };
   }
 
@@ -624,7 +676,7 @@ export async function handleTranslateBatch(
         signal: batchAbort.signal,
       });
 
-      await safeAppendDiagnosticSnapshot(execResult.diagnostic);
+      void appendDiagnosticSnapshot(execResult.diagnostic);
 
       if (!execResult.ok) {
         const upstreamErr = new BatchUpstreamFailureError(
@@ -881,6 +933,8 @@ export async function handleTranslateBatch(
               resolvedOutputs.set(dup.id, dupOut);
               emitItemReady(dupOut);
             }
+          } else if (err instanceof BatchUpstreamFailureError) {
+            unhandledSubFailure = err;
           } else if (collectOrphansForRescue) {
             orphanedGroups.push([sub.key, sub.dupItems]);
           } else if (unhandledSubFailure === null) {
@@ -917,6 +971,15 @@ export async function handleTranslateBatch(
     true,
   );
   let lastExecResult = initialOutcome.execResult;
+  // The engine already performed applicable HTTP retries. Rescue only orphaned
+  // items (such as an omitted slot), never replay a failed upstream batch.
+  const failure = initialOutcome.unhandledSubFailure;
+  if (failure instanceof BatchUpstreamFailureError) {
+    return {
+      ok: false, requestId: request.requestId, providerId: provider.id, model: provider.model,
+      items: itemsOnFailure(), diagnostic: failure.diagnostic, error: failure.batchError,
+    };
+  }
 
   if (lastExecResult && !lastExecResult.ok) {
     return {
@@ -1020,6 +1083,21 @@ export async function handleTranslateImage(
   config: MarginConfig,
   env: BackgroundRouterEnv = {},
 ): Promise<TranslateImageResponse> {
+  const visited = new Set<string>();
+  while (true) {
+    const result = await translateImageOnProvider(request, config, env);
+    if (result.ok || env.signal?.aborted) return result;
+    const next = nextBackup(result, config, visited);
+    if (!next || (next.protocol !== 'openai-chat' && next.protocol !== 'anthropic-messages')) return result;
+    request = { ...request, providerId: next.id };
+  }
+}
+
+async function translateImageOnProvider(
+  request: TranslateImageRequest,
+  config: MarginConfig,
+  env: BackgroundRouterEnv,
+): Promise<TranslateImageResponse> {
   const resolvedId = resolveProviderIdForScene(
     'image',
     config.routing,
@@ -1062,7 +1140,7 @@ export async function handleTranslateImage(
       latencyMs: 0,
       rawError: msg,
     });
-    await safeAppendDiagnosticSnapshot(diagnostic);
+    void appendDiagnosticSnapshot(diagnostic);
     return {
       ok: false,
       requestId: request.requestId,
@@ -1072,7 +1150,7 @@ export async function handleTranslateImage(
       diagnostic,
       error: {
         code: errCode,
-        message: msg,
+        message: diagnostic.sanitizedError ?? errCode,
         retryable: false,
       },
     };
@@ -1105,7 +1183,7 @@ export async function handleTranslateImage(
     signal: env.signal,
   });
 
-  await safeAppendDiagnosticSnapshot(visionExec.diagnostic);
+  void appendDiagnosticSnapshot(visionExec.diagnostic);
 
   if (!visionExec.ok) {
     return {
@@ -1236,6 +1314,9 @@ export async function handleRuntimeRpcRequest(
           request.payload?.providerId,
         );
         const prov = config.providers[provId];
+        const pool = env.pool ?? defaultProviderPool;
+        await pool.ready();
+        if (pool.checkCircuit(provId)) return { ok: true };
         if (
           prov &&
           prov.enabled &&
@@ -1379,7 +1460,7 @@ export function attachStreamTranslationPort(
               ...env,
               signal: controller.signal,
             },
-            {
+            msg.stream === false ? undefined : {
               stream: true,
               onDelta: (rawDelta) => {
                 if (controller.signal.aborted || portDisconnected) return;
@@ -1404,7 +1485,7 @@ export function attachStreamTranslationPort(
             return;
           }
 
-          if (!response.ok && response.error) {
+          if (!response.ok && response.error && msg.stream !== false) {
             safePost({
               type: 'error',
               requestId: payload.requestId,
@@ -1422,7 +1503,7 @@ export function attachStreamTranslationPort(
             return;
           }
           const message =
-            err instanceof Error ? err.message : 'Stream translation failed.';
+            sanitizeErrorText(err) || 'Stream translation failed.';
           safePost({
             type: 'error',
             requestId: payload.requestId,
