@@ -110,6 +110,7 @@ export type RichTokenDescriptor =
       id: number;
       kind: 'atomic';
       originalElement: Element;
+      graphic?: InlineGraphic;
     };
 
 export interface TokenizedParagraph {
@@ -269,6 +270,63 @@ export function cloneFormattingElementSafely(
   return clone;
 }
 
+interface InlineGraphic {
+  width: string;
+  height: string;
+  align: string;
+  display: string;
+}
+
+// Read before target-only rendering hides/reparents the source. Cloned class names
+// alone cannot reproduce ancestor selectors, and source style is deliberately stripped.
+function inspectInlineGraphic(el: Element): InlineGraphic | undefined {
+  if (el.localName !== 'img' && el.localName !== 'svg') return;
+  const css = el.ownerDocument.defaultView?.getComputedStyle(el);
+  if (!css) return;
+  if (css.display === 'none' || /^(hidden|collapse)$/.test(css.visibility)) {
+    return { width: '', height: '', align: '', display: 'none' };
+  }
+
+  const alt = el.getAttribute('alt') ?? '';
+  const emoji = /emoji|emote|yt-core-attributed-string__image-element/i.test(
+    `${el.getAttribute('class')} ${el.parentElement?.getAttribute('class')}`,
+  ) || /^(:[^\s:]+:|[\p{Extended_Pictographic}\p{Regional_Indicator}\p{Emoji_Modifier}\u200d\ufe0f]+)$/u.test(alt);
+  const pixels = (value: string) => /^\d+(?:\.\d+)?px$/.test(value) ? parseFloat(value) : 0;
+  let width = pixels(css.width);
+  let height = pixels(css.height);
+  if (!width || !height) {
+    const rect = el.getBoundingClientRect();
+    width ||= rect.width || Math.max(0, Number(el.getAttribute('width')) || 0);
+    height ||= rect.height || Math.max(0, Number(el.getAttribute('height')) || 0);
+  }
+  const limit = Math.max(64, pixels(css.fontSize) * 3);
+  const small = (width > 0 || height > 0) && Math.max(width, height) <= limit;
+  const icon = /(?:^|[-_\s])icon(?:$|[-_\s])/i.test(el.getAttribute('class') ?? '');
+  if (!emoji && !icon && (!small || !width || !height)) return; // Leave photos and diagrams alone.
+
+  const align = css.verticalAlign;
+  return {
+    width: small ? `${width || height}px` : '1em',
+    height: small ? `${height || width}px` : '1em',
+    align: /^(baseline|middle|sub|super|text-top|text-bottom|top|bottom|-?\d+(?:\.\d+)?(?:px|%))$/.test(align)
+      ? align : 'middle',
+    display: css.display === 'inline' ? 'inline' : 'inline-block',
+  };
+}
+
+function applyInlineGraphic(clone: HTMLElement | SVGElement, graphic: InlineGraphic): void {
+  // Scoped to the sanitized clone, including inside shadow roots and under site resets.
+  const style = clone.style;
+  style.setProperty('display', graphic.display, 'important');
+  if (graphic.display === 'none') return;
+  style.setProperty('vertical-align', graphic.align, 'important');
+  for (const axis of ['width', 'height'] as const) {
+    style.setProperty(axis, graphic[axis], 'important');
+    style.setProperty(`min-${axis}`, '0', 'important');
+    style.setProperty(`max-${axis}`, graphic[axis], 'important');
+  }
+}
+
 /**
  * Reconstructs an atomic inline element (`code`, `.katex`, `mjx-container`, `img`, `svg`)
  * strictly via `cloneNode(false)` + attribute whitelisting + `document.createTextNode(...)`.
@@ -276,7 +334,7 @@ export function cloneFormattingElementSafely(
 export function cloneAtomicNodeSafely(
   origNode: Node,
   doc: Document,
-  context: { inSvg?: boolean; inMath?: boolean } = {},
+  context: { inSvg?: boolean; inMath?: boolean; graphic?: InlineGraphic } = {},
 ): Node {
   if (origNode.nodeType === Node.TEXT_NODE) {
     return doc.createTextNode(origNode.nodeValue ?? '');
@@ -364,6 +422,12 @@ export function cloneAtomicNodeSafely(
     }
 
     clone.removeAttribute(attrName);
+  }
+
+  if (!inMath && !context.inSvg && (upperTag === 'IMG' || upperTag === 'SVG')) {
+    // Nested graphics in atomic notranslate wrappers have no token of their own.
+    const graphic = 'graphic' in context ? context.graphic : inspectInlineGraphic(el);
+    if (graphic) applyInlineGraphic(clone as HTMLElement | SVGElement, graphic);
   }
 
   for (let i = 0; i < el.childNodes.length; i++) {
@@ -506,7 +570,9 @@ export function tokenizeParagraph(
 
       if (isAtomicInlineElement(el, { insideParagraph: true })) {
         const id = nextId++;
-        tokens.set(id, { id, kind: 'atomic', originalElement: el });
+        tokens.set(id, {
+          id, kind: 'atomic', originalElement: el, graphic: inspectInlineGraphic(el),
+        });
         plainChars += el.textContent ?? '';
         out += `<m${id}/>`;
         continue;
@@ -1123,9 +1189,8 @@ function finalizeSegmentChunk(
       } else if (n.kind === 'atomic') {
         const localId = nextLocalId++;
         localTokens.set(localId, {
+          ...n.descriptor,
           id: localId,
-          kind: 'atomic',
-          originalElement: n.descriptor.originalElement,
         });
         acc += `<m${localId}/>`;
         plainAcc += n.descriptor.originalElement.textContent ?? '';
@@ -1299,6 +1364,10 @@ function cleanFallbackTextSegment(
   return cleaned;
 }
 
+function cloneAtomicToken(token: AtomicTokenDescriptor, doc: Document): Node {
+  return cloneAtomicNodeSafely(token.originalElement, doc, token);
+}
+
 function createFallbackFragmentPreservingAtomics(
   doc: Document,
   translatedText: string,
@@ -1354,7 +1423,7 @@ function createFallbackFragmentPreservingAtomics(
     if (seg.length > 0) {
       frag.appendChild(doc.createTextNode(seg));
     }
-    frag.appendChild(cloneAtomicNodeSafely(hit.descriptor.originalElement, doc));
+    frag.appendChild(cloneAtomicToken(hit.descriptor, doc));
     cursor = hit.end;
   }
 
@@ -1453,7 +1522,7 @@ export function reconstructRichDom(
         return fallback();
       }
       usedIds.add(id);
-      const clonedAtomic = cloneAtomicNodeSafely(descriptor.originalElement, doc);
+      const clonedAtomic = cloneAtomicToken(descriptor, doc);
       stack[stack.length - 1].node.appendChild(clonedAtomic);
       continue;
     }
@@ -1470,7 +1539,7 @@ export function reconstructRichDom(
           lastIndex += emptyClosePrefix.length;
           markerRegex.lastIndex = lastIndex;
           usedIds.add(id);
-          const clonedAtomic = cloneAtomicNodeSafely(descriptor.originalElement, doc);
+          const clonedAtomic = cloneAtomicToken(descriptor, doc);
           stack[stack.length - 1].node.appendChild(clonedAtomic);
           continue;
         }
