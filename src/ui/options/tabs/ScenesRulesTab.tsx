@@ -1,4 +1,8 @@
-import { SUPPORTED_LANGUAGES } from '@shared/constants';
+import {
+  SUPPORTED_LANGUAGES,
+  normalizeSubtitleLearningSettings,
+  secondaryTargetLanguages,
+} from '@shared/constants';
 import type {
   HoverModifierKey,
   MarginConfig,
@@ -25,9 +29,28 @@ export interface ScenesRulesTabProps {
 
 const SUBTITLE_SCALE_PRESETS = [100, 85, 70] as const;
 
+const PREVIEW_CAPTIONS: Readonly<Record<string, string>> = {
+  'zh-CN': '我们开始吧。',
+  'zh-TW': '我們開始吧。',
+  en: "Let's begin.",
+  ja: '始めましょう。',
+  ko: '시작해 봅시다.',
+  fr: 'Commençons.',
+  de: 'Fangen wir an.',
+  es: 'Empecemos.',
+  ru: 'Начнём.',
+  pt: 'Vamos começar.',
+  it: 'Cominciamo.',
+  ar: 'لنبدأ.',
+  vi: 'Hãy bắt đầu nào.',
+  th: 'มาเริ่มกันเลย',
+};
+
 export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
   const lang = draft.interfaceLang;
   const targetLangOptions = SUPPORTED_LANGUAGES.filter((l) => l.code !== 'auto');
+  const learning = normalizeSubtitleLearningSettings(draft.targetLang, draft.subtitles);
+  const learningLanguages = secondaryTargetLanguages(draft.targetLang);
 
   const selectionValue: SelectionTriggerMode = draft.selection.enabled
     ? draft.selection.triggerMode === 'off'
@@ -66,6 +89,12 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
   const previewTransPx = Math.round(17 * (transScale / 100) * 10) / 10;
 
   const en = lang === 'en';
+  const audioLabel = en ? 'Keep original audio' : '锁定原声音轨';
+  const learningLabel = en ? 'Learn from native-language videos' : '用母语视频学外语';
+  const secondaryLabel = en ? 'Learning language' : '学习语言';
+  const learningScaleLabel = en ? 'Learning language size' : '学习语言字号';
+  const nativeScaleLabel = en ? 'Native language size' : '母语字号';
+  const tintLabel = en ? 'Native language tint' : '母语字幕色调';
 
   const renderScalePresets = (current: number, apply: (preset: number) => void, label: string) => (
     <div class="mp-segmented mp-scale-presets" role="radiogroup" aria-label={label}>
@@ -95,8 +124,8 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
             </h2>
             <p class="mp-section-desc">
               {en
-                ? 'Hybrid YouTube caption engine: syncs native player color/opacity/edge options live while keeping independent 100% / 70% bilingual typography and PiP.'
-                : '融合 YouTube 原生字幕设置（自动联动播放器 ⚙ 字幕选项的颜色、背景透明度与描边），兼顾原文 100% / 译文 70% 独立字号、防遮挡抬升与双语画中画。'}
+                ? 'In the player and Picture-in-Picture, bilingual captions show the learning language above your native language. Each line keeps its own size when translation changes direction.'
+                : '在播放器和画中画中，双语字幕上排显示学习语言，下排显示母语。翻译方向改变时，两排各自保留设定的字号。'}
             </p>
           </div>
         </div>
@@ -110,8 +139,8 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
           >
             <span class="mp-subtitle-stage-badge">
               {en
-                ? `16:9 Live Preview · ${sourceScale}% / ${transScale}%`
-                : `16:9 实时字幕预览 · 原文 ${sourceScale}% / 译文 ${transScale}%`}
+                ? `Preview · Learning ${sourceScale}% / Native ${transScale}%`
+                : `实时预览 · 学习语言 ${sourceScale}% / 母语 ${transScale}%`}
             </span>
 
             <div
@@ -132,7 +161,9 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                   data-testid="subtitle-preview-source"
                   style={{ fontSize: `${previewSourcePx}px` }}
                 >
-                  <span class="margin-sub-seg">this. Let&apos;s get it.</span>
+                  <span class="margin-sub-seg" lang={learning.secondaryTargetLang} dir="auto">
+                    {PREVIEW_CAPTIONS[learning.secondaryTargetLang]}
+                  </span>
                 </div>
               ) : null}
               {draft.subtitles.displayMode !== 'source-only' ? (
@@ -141,7 +172,11 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                   data-testid="subtitle-preview-trans"
                   style={{ fontSize: `${previewTransPx}px` }}
                 >
-                  <span class="margin-sub-seg">来吧，开始！</span>
+                  <span class="margin-sub-seg" lang={draft.targetLang} dir="auto">
+                    {Object.hasOwn(PREVIEW_CAPTIONS, draft.targetLang)
+                      ? PREVIEW_CAPTIONS[draft.targetLang]
+                      : en ? 'Native language' : '母语'}
+                  </span>
                 </div>
               ) : null}
             </div>
@@ -161,6 +196,60 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
             </span>
           </figcaption>
         </figure>
+
+        <SettingGroup label={en ? 'Learning on YouTube' : 'YouTube 语言学习'}>
+          <FieldRow
+            label={audioLabel}
+            hint={en
+              ? 'Switch from automatic dubbing to the original track. You can still choose a different track in the player.'
+              : '遇到自动配音时切回原声。你仍可在播放器中手动选择其他音轨。'}
+          >
+            <ToggleSwitch
+              ariaLabel={audioLabel}
+              checked={learning.lockOriginalAudio}
+              onChange={(next) => onMutate((d) => {
+                d.subtitles.lockOriginalAudio = next;
+              })}
+            />
+          </FieldRow>
+          <FieldRow
+            label={learningLabel}
+            hint={en
+              ? 'When the video language matches your usual translation target, show the translation above the original.'
+              : '视频语言与常用翻译目标语言一致时，将译文放在上排，母语原文放在下排。'}
+          >
+            <ToggleSwitch
+              ariaLabel={learningLabel}
+              checked={learning.nativeVideoLearning}
+              onChange={(next) => onMutate((d) => {
+                d.subtitles.nativeVideoLearning = next;
+              })}
+            />
+          </FieldRow>
+          <FieldRow
+            label={secondaryLabel}
+            hint={en
+              ? `Use this language for translations of videos in ${formatLanguageOption(draft.targetLang, lang)}.`
+              : `把母语视频（${formatLanguageOption(draft.targetLang, lang)}）翻译成所选语言。`}
+          >
+            <select
+              class="mp-select"
+              aria-label={secondaryLabel}
+              disabled={!learning.nativeVideoLearning}
+              value={learning.secondaryTargetLang}
+              onChange={(e) => {
+                const value = e.currentTarget.value;
+                onMutate((d) => {
+                  d.subtitles.secondaryTargetLang = value;
+                });
+              }}
+            >
+              {learningLanguages.map(({ code }) => (
+                <option key={code} value={code}>{formatLanguageOption(code, lang)}</option>
+              ))}
+            </select>
+          </FieldRow>
+        </SettingGroup>
 
         <SettingGroup label={en ? 'Caption typography' : '字幕排版'}>
           <FieldRow
@@ -239,17 +328,17 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
               </FieldRow>
 
               <FieldRow
-                label={en ? 'Translation Line Tint' : '译文色彩区分'}
+                label={tintLabel}
                 hint={
                   en
-                    ? 'Keep original and translated lines unified, or tint the secondary line for instant visual separation'
-                    : '默认跟随原生字色，也可为下方译文设置柔和暖白或浅琥珀色以便一眼区分双语'
+                    ? 'Use the player color or choose a tint for the lower line, even when it shows the original.'
+                    : '下排母语字幕默认跟随播放器字色。自选色调也适用于母语原文。'
                 }
               >
                 <SegmentedControl
-                  ariaLabel={en ? 'Translation Line Tint' : '译文色彩区分'}
+                  ariaLabel={tintLabel}
                   options={[
-                    { value: 'follow', label: en ? 'Follow Native' : '跟随原文' },
+                    { value: 'follow', label: en ? 'Player color' : '跟随播放器' },
                     { value: 'warm-ivory', label: en ? 'Warm Ivory' : '柔和暖白' },
                     { value: 'amber', label: en ? 'Soft Amber' : '浅琥珀金' },
                     { value: 'cyan', label: en ? 'Clear Cyan' : '清透青' },
@@ -266,12 +355,12 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
           ) : null}
 
           <FieldRow
-            label={en ? 'Original Caption Scale' : '原文字幕字号比例'}
+            label={learningScaleLabel}
             badge={<StatusPill tone="mono">{sourceScale}%</StatusPill>}
             hint={
               en
-                ? '100% matches standard YouTube player caption sizing'
-                : '100% 与 YouTube 播放器原生英文字幕标准比例一致'
+                ? 'At 100%, the upper line matches the standard YouTube caption size.'
+                : '上排默认 100%，与 YouTube 播放器标准字幕字号一致。'
             }
           >
             <div class="mp-scale-control">
@@ -279,7 +368,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                 type="range"
                 class="mp-range"
                 data-testid="subtitle-source-scale-slider"
-                aria-label={en ? 'Original Caption Scale' : '原文字幕字号比例'}
+                aria-label={learningScaleLabel}
                 min={50}
                 max={160}
                 step={5}
@@ -299,18 +388,18 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                   onMutate((d) => {
                     d.subtitles.sourceScalePercent = preset;
                   }),
-                en ? 'Original scale presets' : '原文字号预设',
+                en ? 'Learning language size presets' : '学习语言字号预设',
               )}
             </div>
           </FieldRow>
 
           <FieldRow
-            label={en ? 'Translation Caption Scale' : '译文字幕字号比例'}
+            label={nativeScaleLabel}
             badge={<StatusPill tone="mono">{transScale}%</StatusPill>}
             hint={
               en
-                ? '70% keeps the secondary translation crisp without crowding video visuals'
-                : '默认 70% 让译文清晰易读且不遮挡视频主体画面'
+                ? 'The lower line defaults to 70% to leave more of the video visible.'
+                : '下排默认 70%，减少对画面的遮挡。'
             }
           >
             <div class="mp-scale-control">
@@ -318,7 +407,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                 type="range"
                 class="mp-range"
                 data-testid="subtitle-trans-scale-slider"
-                aria-label={en ? 'Translation Caption Scale' : '译文字幕字号比例'}
+                aria-label={nativeScaleLabel}
                 min={50}
                 max={160}
                 step={5}
@@ -339,7 +428,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
                     d.subtitles.translationScalePercent = preset;
                     d.subtitles.fontSizePercent = preset;
                   }),
-                en ? 'Translation scale presets' : '译文字号预设',
+                en ? 'Native language size presets' : '母语字号预设',
               )}
             </div>
           </FieldRow>

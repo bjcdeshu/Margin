@@ -7,6 +7,7 @@ import {
   clampSeekTime,
   cleanPipCueText,
   computePipDimensions,
+  extractYoutubeVideoId,
   normalizeActiveCueState,
   normalizeBgOpacityOverride,
   normalizeSubtitleStylePreset,
@@ -18,6 +19,7 @@ import {
   PIP_NOTICE_HOST_ID,
   resolveEffectiveTranslationScale,
   resolveRenderedCueLines,
+  resolveSlotLanguages,
   resolveSubtitleCjkFallbackForLang,
   resolveSubtitleTargetDir,
 } from './shared';
@@ -135,6 +137,9 @@ function getPipStrings(langHint?: string): PipUiStrings {
   };
 }
 
+// A replacement controller can open PiP on the same video before an old request resolves.
+const latestOpenByVideo = new WeakMap<PipCapableVideoElement, object>();
+
 /**
  * Direct-Bus YouTube Bilingual Document PiP Player + Guardrail 2 Native Video PiP Fallback.
  */
@@ -147,6 +152,7 @@ export class YoutubePipPlayer {
   private readonly noticeDurationMs: number;
 
   private pipWindow: Window | null = null;
+  private pendingOpen: { video: PipCapableVideoElement; videoId: string } | null = null;
   private pipDocument: Document | null = null;
   private sourceVideo: PipCapableVideoElement | null = null;
   private mirrorVideo: PipCapableVideoElement | null = null;
@@ -170,6 +176,8 @@ export class YoutubePipPlayer {
   }
 
   public isActive(): boolean {
+    // Navigation and a second toggle must be able to cancel either PiP request.
+    if (this.pendingOpen) return true;
     if (this.videoMode === 'native') {
       return Boolean(
         this.sourceVideo &&
@@ -203,23 +211,17 @@ export class YoutubePipPlayer {
   public updateCue(input: Partial<MarginActiveCueState> | null | undefined): void {
     if (this.destroyed) return;
     const normalized = normalizeActiveCueState({
-      mode: this.cueState.mode,
-      targetLang: this.cueState.targetLang,
-      fontSizePercent: this.cueState.fontSizePercent,
-      sourceScalePercent: this.cueState.sourceScalePercent,
-      translationScalePercent: this.cueState.translationScalePercent,
-      stylePreset: this.cueState.stylePreset,
-      bgOpacityPercent: this.cueState.bgOpacityPercent,
-      translationTint: this.cueState.translationTint,
-      nativeTheme: this.cueState.nativeTheme,
-      position: this.cueState.position,
+      ...this.cueState,
+      original: '',
+      translated: '',
+      startMs: null,
+      endMs: null,
       ...input,
     });
 
-    const lines = resolveRenderedCueLines(normalized);
-    const hasVisibleText = Boolean(lines.originalLine || lines.translatedLine);
-
-    if (hasVisibleText) {
+    // Only debounce gaps. A new cue awaiting its target-only translation
+    // must immediately replace the previous cue, just like the page overlay.
+    if (normalized.original || normalized.translated) {
       this.cancelClearTimer();
       this.cueState = normalized;
       this.renderPipSubtitles();
@@ -229,6 +231,8 @@ export class YoutubePipPlayer {
     // Always apply non-text style/position/locale changes immediately even while debouncing text clear
     const styleChanged =
       normalized.targetLang !== this.cueState.targetLang ||
+      normalized.sourceLang !== this.cueState.sourceLang ||
+      normalized.reversed !== this.cueState.reversed ||
       normalized.fontSizePercent !== this.cueState.fontSizePercent ||
       normalized.sourceScalePercent !== this.cueState.sourceScalePercent ||
       normalized.translationScalePercent !== this.cueState.translationScalePercent ||
@@ -244,17 +248,11 @@ export class YoutubePipPlayer {
 
     if (styleChanged) {
       this.cueState = {
-        ...this.cueState,
-        mode: normalized.mode,
-        targetLang: normalized.targetLang,
-        fontSizePercent: normalized.fontSizePercent,
-        sourceScalePercent: normalized.sourceScalePercent,
-        translationScalePercent: normalized.translationScalePercent,
-        stylePreset: normalized.stylePreset,
-        bgOpacityPercent: normalized.bgOpacityPercent,
-        translationTint: normalized.translationTint,
-        nativeTheme: normalized.nativeTheme,
-        position: normalized.position,
+        ...normalized,
+        original: this.cueState.original,
+        translated: this.cueState.translated,
+        startMs: this.cueState.startMs,
+        endMs: this.cueState.endMs,
       };
       this.renderPipSubtitles();
     }
@@ -268,22 +266,7 @@ export class YoutubePipPlayer {
     }
 
     if (this.clearTimer === null) {
-      this.clearTimer = setTimeout(() => {
-        this.clearTimer = null;
-        this.cueState = normalizeActiveCueState({
-          mode: this.cueState.mode,
-          targetLang: this.cueState.targetLang,
-          fontSizePercent: this.cueState.fontSizePercent,
-          sourceScalePercent: this.cueState.sourceScalePercent,
-          translationScalePercent: this.cueState.translationScalePercent,
-          stylePreset: this.cueState.stylePreset,
-          bgOpacityPercent: this.cueState.bgOpacityPercent,
-          translationTint: this.cueState.translationTint,
-          nativeTheme: this.cueState.nativeTheme,
-          position: this.cueState.position,
-        });
-        this.renderPipSubtitles();
-      }, this.clearDelayMs);
+      this.clearTimer = setTimeout(() => this.clearCueImmediately(), this.clearDelayMs);
     }
   }
 
@@ -298,19 +281,20 @@ export class YoutubePipPlayer {
           | 'bgOpacityPercent'
           | 'translationTint'
         >
-      > & {
-        targetLang?: string;
-      },
+      > & Pick<MarginActiveCueState, 'targetLang' | 'sourceLang' | 'reversed'>,
   ): void {
     if (this.destroyed) return;
     const transScale = resolveEffectiveTranslationScale(settings);
     this.cueState = normalizeActiveCueState({
       ...this.cueState,
       mode: settings.displayMode,
-      targetLang:
-        settings.targetLang !== undefined
-          ? normalizeSubtitleTargetLang(settings.targetLang)
-          : this.cueState.targetLang,
+      sourceLang: settings.sourceLang ?? this.cueState.sourceLang,
+      reversed: settings.reversed ?? this.cueState.reversed,
+      // Config broadcasts can carry the global native language. Only a new
+      // plan may replace a reversed cue's effective learning language.
+      targetLang: this.cueState.reversed && settings.reversed === undefined
+        ? this.cueState.targetLang
+        : settings.targetLang ?? this.cueState.targetLang,
       fontSizePercent: settings.fontSizePercent ?? transScale,
       sourceScalePercent:
         settings.sourceScalePercent ?? this.cueState.sourceScalePercent ?? 100,
@@ -334,23 +318,12 @@ export class YoutubePipPlayer {
 
   public clearCueImmediately(): void {
     this.cancelClearTimer();
-    this.cueState = normalizeActiveCueState({
-      mode: this.cueState.mode,
-      targetLang: this.cueState.targetLang,
-      fontSizePercent: this.cueState.fontSizePercent,
-      sourceScalePercent: this.cueState.sourceScalePercent,
-      translationScalePercent: this.cueState.translationScalePercent,
-      stylePreset: this.cueState.stylePreset,
-      bgOpacityPercent: this.cueState.bgOpacityPercent,
-      translationTint: this.cueState.translationTint,
-      nativeTheme: this.cueState.nativeTheme,
-      position: this.cueState.position,
-    });
+    this.cueState = { ...this.cueState, original: '', translated: '', startMs: null, endMs: null };
     this.renderPipSubtitles();
   }
 
   public async open(): Promise<PipOpenMode> {
-    if (this.destroyed) return 'error';
+    if (this.destroyed || this.isActive()) return 'error';
 
     const strings = getPipStrings(this.hostDocument.documentElement.lang);
     const sourceVideo = this.findSourceVideo();
@@ -360,46 +333,48 @@ export class YoutubePipPlayer {
     }
 
     const docPip = this.hostWindow.documentPictureInPicture;
-
-    // Guardrail 2: Fallback gracefully to native `video.requestPictureInPicture()` + Quiet Paper notice
-    if (!docPip || typeof docPip.requestWindow !== 'function') {
-      if (typeof sourceVideo.requestPictureInPicture === 'function') {
-        try {
-          await sourceVideo.requestPictureInPicture();
-          this.sourceVideo = sourceVideo;
-          this.videoMode = 'native';
-
-          const onLeaveNativePip = () => {
-            if (this.videoMode === 'native') {
-              this.cleanupState();
-            }
-          };
-          sourceVideo.addEventListener('leavepictureinpicture', onLeaveNativePip, {
-            once: true,
-          });
-          this.cleanupCallbacks.push(() =>
-            sourceVideo.removeEventListener('leavepictureinpicture', onLeaveNativePip),
-          );
-
-          this.showQuietPaperNotice(strings.nativeFallbackNotice);
-          this.onActiveChange?.(true, 'native-video-pip');
-          return 'native-video-pip';
-        } catch {
-          this.showQuietPaperNotice(strings.openFailed);
+    // Chrome cannot abort a PiP request. Only the current request may
+    // attach a video or mutate the session, even after a close and reopen.
+    const request = {
+      video: sourceVideo,
+      videoId: extractYoutubeVideoId(this.hostWindow.location?.href ?? ''),
+    };
+    this.pendingOpen = request;
+    latestOpenByVideo.set(sourceVideo, request);
+    const isCurrent = () => !this.destroyed && this.pendingOpen === request &&
+      latestOpenByVideo.get(sourceVideo) === request && this.pendingVideoMatches();
+    try {
+      if (!docPip || typeof docPip.requestWindow !== 'function') {
+        if (typeof sourceVideo.requestPictureInPicture !== 'function') {
+          this.showQuietPaperNotice(strings.unsupported);
+          return 'unsupported';
+        }
+        await sourceVideo.requestPictureInPicture();
+        if (!isCurrent()) {
+          if (latestOpenByVideo.get(sourceVideo) === request && this.hostDocument.pictureInPictureElement === sourceVideo) {
+            try { await this.hostDocument.exitPictureInPicture?.(); } catch { /* Already exited. */ }
+          }
           return 'error';
         }
+        this.sourceVideo = sourceVideo;
+        this.videoMode = 'native';
+        const onLeaveNativePip = () => {
+          if (this.videoMode === 'native') this.cleanupState();
+        };
+        sourceVideo.addEventListener('leavepictureinpicture', onLeaveNativePip, { once: true });
+        this.cleanupCallbacks.push(() =>
+          sourceVideo.removeEventListener('leavepictureinpicture', onLeaveNativePip),
+        );
+        this.showQuietPaperNotice(strings.nativeFallbackNotice);
+        this.pendingOpen = null;
+        this.onActiveChange?.(true, 'native-video-pip');
+        return 'native-video-pip';
       }
 
-      this.showQuietPaperNotice(strings.unsupported);
-      return 'unsupported';
-    }
-
-    const dimensions = computePipDimensions(
-      sourceVideo.videoWidth || sourceVideo.clientWidth,
-      sourceVideo.videoHeight || sourceVideo.clientHeight,
-    );
-
-    try {
+      const dimensions = computePipDimensions(
+        sourceVideo.videoWidth || sourceVideo.clientWidth,
+        sourceVideo.videoHeight || sourceVideo.clientHeight,
+      );
       let pipWindow: Window;
       try {
         pipWindow = await docPip.requestWindow({
@@ -407,10 +382,14 @@ export class YoutubePipPlayer {
           preferInitialWindowPlacement: true,
         });
       } catch (err) {
-        if (!(err instanceof TypeError)) throw err;
+        if (!(err instanceof TypeError) || !isCurrent()) throw err;
         pipWindow = await docPip.requestWindow(dimensions);
       }
 
+      if (!isCurrent() || pipWindow.closed) {
+        if (!pipWindow.closed && pipWindow !== this.pipWindow) pipWindow.close();
+        return 'error';
+      }
       this.pipWindow = pipWindow;
       this.pipDocument = pipWindow.document;
       this.sourceVideo = sourceVideo;
@@ -418,20 +397,26 @@ export class YoutubePipPlayer {
       const attachedMode = this.setupPipDocument(pipWindow, sourceVideo, strings);
       const openMode: PipOpenMode =
         attachedMode === 'stream' ? 'document-pip-stream' : 'document-pip-moved';
+      this.pendingOpen = null;
       this.onActiveChange?.(true, openMode);
       return openMode;
     } catch {
-      this.showQuietPaperNotice(strings.openFailed);
-      this.cleanupState();
+      if (this.pendingOpen === request && (this.pipWindow || isCurrent())) {
+        this.showQuietPaperNotice(strings.openFailed);
+        void this.close();
+      }
       return 'error';
+    } finally {
+      if (this.pendingOpen === request) this.pendingOpen = null;
     }
   }
 
   public async close(): Promise<void> {
+    this.pendingOpen = null;
     if (this.videoMode === 'native') {
       try {
         if (
-          this.hostDocument.pictureInPictureElement &&
+          this.hostDocument.pictureInPictureElement === this.sourceVideo &&
           typeof this.hostDocument.exitPictureInPicture === 'function'
         ) {
           await this.hostDocument.exitPictureInPicture();
@@ -454,7 +439,18 @@ export class YoutubePipPlayer {
     this.cleanupState();
   }
 
+  private pendingVideoMatches(): boolean {
+    const pending = this.pendingOpen;
+    return !!pending &&
+      pending.videoId === extractYoutubeVideoId(this.hostWindow.location?.href ?? '') &&
+      pending.video === this.findSourceVideo();
+  }
+
   public handleVideoCheck(): void {
+    if (this.pendingOpen && !this.pendingVideoMatches()) {
+      void this.close();
+      return;
+    }
     if (!this.pipWindow || !this.sourceVideo || this.videoMode === 'moved') return;
     const current = this.findSourceVideo();
     if (current && current !== this.sourceVideo) {
@@ -564,7 +560,7 @@ export class YoutubePipPlayer {
     root.appendChild(controls);
 
     const onPageHide = () => {
-      this.cleanupState();
+      if (this.pipWindow === pipWindow) this.cleanupState();
     };
     const onKeyDown = (event: KeyboardEvent) => {
       this.handlePipKeyDown(event, sourceVideo);
@@ -842,13 +838,15 @@ export class YoutubePipPlayer {
     origSeg.textContent = originalLine;
     originalEl.hidden = !originalLine;
 
-    const targetBcp47 = normalizeSubtitleTargetLang(this.cueState.targetLang);
-    if (targetBcp47) {
-      translatedEl.setAttribute('lang', targetBcp47);
-      translatedEl.setAttribute('dir', resolveSubtitleTargetDir(targetBcp47));
-    } else {
-      translatedEl.removeAttribute('lang');
-      translatedEl.removeAttribute('dir');
+    const { upper, lower } = resolveSlotLanguages(this.cueState);
+    for (const [line, lang] of [[originalEl, upper], [translatedEl, lower]] as const) {
+      if (lang) {
+        line.lang = lang;
+        line.dir = resolveSubtitleTargetDir(lang);
+      } else {
+        line.removeAttribute('lang');
+        line.removeAttribute('dir');
+      }
     }
 
     let transSeg = translatedEl.querySelector<HTMLElement>('.margin-sub-seg');
@@ -1046,6 +1044,7 @@ function buildPipWindowStyles(): string {
       display: none !important;
     }
     .margin-pip-line {
+      unicode-bidi: isolate;
       width: fit-content;
       max-width: 96%;
       padding: 0;
@@ -1073,6 +1072,7 @@ function buildPipWindowStyles(): string {
     }
     .margin-pip-original,
     .cue-orig {
+      font-family: var(--margin-sub-orig-font-family);
       color: var(--margin-yt-fg, #ffffff);
       font-size: calc(clamp(14px, 3.2vw, 24px) * var(--margin-orig-scale, 1) * var(--margin-yt-scale-mult, 1));
       font-weight: 500;
@@ -1087,7 +1087,6 @@ function buildPipWindowStyles(): string {
       font-family: var(--margin-sub-trans-font-family);
       font-size: calc(clamp(14px, 3.2vw, 24px) * var(--margin-trans-scale, 0.7) * var(--margin-yt-scale-mult, 1));
       font-weight: 500;
-      unicode-bidi: isolate;
     }
     #margin-pip-subtitles[data-style-preset="youtube-native"] .margin-pip-translated,
     #margin-pip-subtitles[data-style-preset="youtube-native"] .cue-trans {

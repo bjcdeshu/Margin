@@ -122,6 +122,14 @@ export function resolveSubtitleTargetDir(bcp47: string): 'rtl' | 'ltr' {
   return RTL_SUBTITLE_PRIMARY_LANGS.has(primary) ? 'rtl' : 'ltr';
 }
 
+type CueLanguages = Pick<MarginActiveCueState, 'sourceLang' | 'targetLang' | 'reversed'>;
+
+export function resolveSlotLanguages(cue: CueLanguages): { upper: string; lower: string } {
+  const source = normalizeSubtitleTargetLang(normalizeYoutubeLangTag(cue.sourceLang));
+  const target = normalizeSubtitleTargetLang(cue.targetLang);
+  return cue.reversed === true ? { upper: target, lower: source } : { upper: source, lower: target };
+}
+
 export function resolveSubtitleCjkFallbackForLang(bcp47: string): string {
   const canonical = normalizeSubtitleTargetLang(bcp47 || '');
   const lower = (canonical || bcp47 || '').trim().toLowerCase();
@@ -311,9 +319,8 @@ export function extractTimedTextTrackIdentity(trackUrl?: string): string {
     const name = parsed.searchParams.get('name') ?? '';
     const lang = parsed.searchParams.get('lang') ?? '';
     const tlang = parsed.searchParams.get('tlang') ?? '';
-    return [vssId, kind, name, lang, tlang]
-      .map((part) => part.trim())
-      .join('|');
+    const trackId = parsed.searchParams.get('track_id') ?? parsed.searchParams.get('trackId') ?? '';
+    return JSON.stringify([parsed.searchParams.get('v'), vssId, kind, name, lang, tlang, trackId]);
   } catch {
     return '';
   }
@@ -544,15 +551,56 @@ function normalizeForEcho(text: string): string {
   return text.normalize('NFKC').replace(/[\s\p{P}\p{Cf}]/gu, '');
 }
 
+const SUBTITLE_URL = /^(?:https?:\/\/|www\.)\S+$/i;
+
+function stripSurroundingPunctuation(text: string): string {
+  return text.replace(/^[\p{P}\s]+|(?<![\p{P}\s])[\p{P}\s]+$/gu, '');
+}
+
+function canRemainUntranslated(text: string): boolean {
+  const normalized = text.normalize('NFKC').trim();
+  if (/^[\p{P}\p{S}\s]{1,12}$/u.test(normalized)) return true;
+  const value = stripSurroundingPunctuation(normalized);
+  if (/^[\p{N}\p{P}\p{Sc}+\s−]+$/u.test(value) && /\p{N}/u.test(value)) return true;
+  if (SUBTITLE_URL.test(value)) return true;
+
+  // Bound this exception to short names, brands and acronyms. A sentence
+  // containing a capitalized name still needs a translation.
+  if (value.length > 64) return false;
+  const words = value.split(/\s+/);
+  return words.length <= 4 && words.every(word =>
+    /^(?:\p{Lu}|[a-z](?=[A-Z]))[\p{L}\p{M}\p{N}'’.-]*$/u.test(word),
+  );
+}
+
+const CJK_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Bopomofo}]/u;
+
+function containsCjkProse(source: string, text: string, primary: string): boolean {
+  if (!CJK_SCRIPT.test(text) || /^(?:zh|ja|ko|yue|cmn|wuu|nan|hak|gan)$/.test(primary) ||
+      (primary !== 'en' && !CJK_SCRIPT.test(source)) || SUBTITLE_URL.test(stripSurroundingPunctuation(text))) return false;
+  // Embedded Chinese clauses can leak into otherwise fluent English. A name
+  // such as 北京大学 has no grammatical particle between its Han characters.
+  if (primary === 'en' && /\p{Script=Han}[的了着过]\p{Script=Han}/u.test(text)) return true;
+  const letters = text.match(/\p{L}/gu) ?? [];
+  return letters.length > 0 && letters.filter(c => CJK_SCRIPT.test(c)).length * 2 >= letters.length;
+}
+
 // A model may correct ASR in Japanese instead of translating. Equality alone
 // misses these rewrites. Check Han-only echoes too, ignoring punctuation and
 // width differences, without guessing the language of individual Kanji.
 export function isUsableSubtitleTranslation(source: string, translated: string, target: string): boolean {
   const clean = sanitizeSubtitleMarkup(translated);
   if (!clean) return false;
-  if (!normalizeSubtitleTargetLang(target).startsWith('zh')) return true;
   const sourceText = sanitizeSubtitleMarkup(source);
-  if (normalizeForEcho(clean) === normalizeForEcho(sourceText)) return false;
+  const primary = extractPrimaryYoutubeLang(normalizeSubtitleTargetLang(target));
+  const outputKey = normalizeForEcho(clean);
+  const sourceKey = normalizeForEcho(sourceText);
+  if (primary !== 'zh') {
+    if (containsCjkProse(sourceText, clean, primary)) return false;
+    return outputKey.toLowerCase() !== sourceKey.toLowerCase() ||
+      (canRemainUntranslated(sourceText) && canRemainUntranslated(clean));
+  }
+  if (outputKey === sourceKey) return false;
 
   // Allow one decorative の and embedded Katakana names only when the
   // surrounding translation contributes new Han characters.
@@ -992,11 +1040,10 @@ export function resolveTranslationTintColorCss(
 
 export function resolveEffectiveNativeThemeVariables(
   theme?: YoutubeNativeCaptionTheme | null,
-  overrides?: {
+  overrides?: (CueLanguages & {
     bgOpacityPercent?: number | null;
     translationTint?: SubtitleTranslationTint;
-    targetLang?: string;
-  } | null,
+  }) | null,
   targetLang?: string,
 ): {
   fgCss: string;
@@ -1006,6 +1053,7 @@ export function resolveEffectiveNativeThemeVariables(
   shadowCss: string;
   fontCss: string;
   transFontCss: string;
+  subOrigFontCss: string;
   subTransFontCss: string;
   variantCss: string;
   scaleMult: number;
@@ -1029,14 +1077,12 @@ export function resolveEffectiveNativeThemeVariables(
     normalizeTranslationTint(overrides?.translationTint),
     fgCss,
   );
-  const effectiveTargetLang = normalizeSubtitleTargetLang(
-    targetLang !== undefined ? targetLang : overrides?.targetLang,
-  );
-  const transFontCss = buildTranslatedSubtitleFontFamilyCss(
-    base.fontFamilyCss,
-    effectiveTargetLang,
-  );
-  const subTransFontCss = `"YouTube Noto", Roboto, Arial, ${resolveSubtitleCjkFallbackForLang(effectiveTargetLang)}`;
+  const { upper, lower } = resolveSlotLanguages({
+    ...overrides,
+    targetLang: targetLang ?? overrides?.targetLang,
+  });
+  const plainFont = (lang: string) =>
+    `"YouTube Noto", Roboto, Arial, ${resolveSubtitleCjkFallbackForLang(lang)}`;
 
   return {
     fgCss,
@@ -1044,9 +1090,10 @@ export function resolveEffectiveNativeThemeVariables(
     bgCss,
     winBgCss: base.windowBgCss,
     shadowCss,
-    fontCss: base.fontFamilyCss,
-    transFontCss,
-    subTransFontCss,
+    fontCss: upper ? buildTranslatedSubtitleFontFamilyCss(base.fontFamilyCss, upper) : base.fontFamilyCss,
+    transFontCss: buildTranslatedSubtitleFontFamilyCss(base.fontFamilyCss, lower),
+    subOrigFontCss: plainFont(upper),
+    subTransFontCss: plainFont(lower),
     variantCss: base.fontVariantCss,
     scaleMult: base.fontScaleMultiplier,
   };
@@ -1054,20 +1101,12 @@ export function resolveEffectiveNativeThemeVariables(
 
 export function applyNativeThemeVariablesToElement(
   el: HTMLElement,
-  cue: Pick<
+  cue: CueLanguages & Pick<
     MarginActiveCueState,
-    'nativeTheme' | 'bgOpacityPercent' | 'translationTint' | 'targetLang'
+    'nativeTheme' | 'bgOpacityPercent' | 'translationTint'
   >,
 ): void {
-  const vars = resolveEffectiveNativeThemeVariables(
-    cue.nativeTheme,
-    {
-      bgOpacityPercent: cue.bgOpacityPercent,
-      translationTint: cue.translationTint,
-      targetLang: cue.targetLang,
-    },
-    cue.targetLang,
-  );
+  const vars = resolveEffectiveNativeThemeVariables(cue.nativeTheme, cue);
   el.style.setProperty('--margin-yt-fg', vars.fgCss);
   el.style.setProperty('--margin-yt-trans-fg', vars.transFgCss);
   el.style.setProperty('--margin-yt-bg', vars.bgCss);
@@ -1077,6 +1116,7 @@ export function applyNativeThemeVariablesToElement(
   el.style.setProperty('--margin-yt-font-family', vars.fontCss);
   el.style.setProperty('--margin-yt-trans-font', vars.transFontCss);
   el.style.setProperty('--margin-yt-trans-font-family', vars.transFontCss);
+  el.style.setProperty('--margin-sub-orig-font-family', vars.subOrigFontCss);
   el.style.setProperty('--margin-sub-trans-font-family', vars.subTransFontCss);
   el.style.setProperty('--margin-yt-variant', vars.variantCss);
   el.style.setProperty('--margin-yt-scale-mult', vars.scaleMult.toFixed(3));
@@ -1141,7 +1181,8 @@ export function resolveEffectiveTranslationScale(settings: {
 }
 
 /**
- * Normalizes `MarginActiveCueState` and suppresses duplicate `translated === original`.
+ * Keep valid invariant translations (e.g. a URL) for target-only display.
+ * Duplicate visible lines are suppressed when assigning presentation slots.
  */
 export function normalizeActiveCueState(
   input?: Partial<MarginActiveCueState> | null,
@@ -1149,8 +1190,7 @@ export function normalizeActiveCueState(
   const original = cleanPipCueText(input?.original);
   let translated = cleanPipCueText(input?.translated);
 
-  if (translated && (translated === original ||
-    !isUsableSubtitleTranslation(original, translated, input?.targetLang ?? 'zh-CN'))) {
+  if (translated && !isUsableSubtitleTranslation(original, translated, input?.targetLang ?? 'zh-CN')) {
     translated = '';
   }
 
@@ -1197,6 +1237,8 @@ export function normalizeActiveCueState(
     endMs,
     mode,
     targetLang,
+    sourceLang: normalizeSubtitleTargetLang(normalizeYoutubeLangTag(input?.sourceLang)),
+    reversed: input?.reversed === true,
     fontSizePercent,
     sourceScalePercent,
     translationScalePercent,
@@ -1209,22 +1251,18 @@ export function normalizeActiveCueState(
 }
 
 /**
- * Resolves visible original/translated lines for the active display mode.
+ * Filter by meaning first. The legacy line names refer to the upper and lower
+ * presentation slots, so a learning translation can occupy the upper slot.
  */
 export function resolveRenderedCueLines(cue: MarginActiveCueState): {
   originalLine: string;
   translatedLine: string;
 } {
-  if (cue.mode === 'source-only') {
-    return { originalLine: cue.original, translatedLine: '' };
-  }
-  if (cue.mode === 'target-only') {
-    return { originalLine: '', translatedLine: cue.translated };
-  }
-  return {
-    originalLine: cue.original,
-    translatedLine: cue.translated,
-  };
+  const source = cue.mode === 'target-only' ? '' : cue.original;
+  const target = cue.mode === 'source-only' || cue.translated === source ? '' : cue.translated;
+  return cue.reversed === true
+    ? { originalLine: target, translatedLine: source }
+    : { originalLine: source, translatedLine: target };
 }
 
 /**

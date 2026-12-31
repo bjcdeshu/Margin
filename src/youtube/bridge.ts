@@ -12,6 +12,10 @@ function text(value: unknown, limit = 256): value is string {
   return typeof value === 'string' && value.length <= limit;
 }
 
+function language(value: unknown): value is string {
+  return text(value, 64) && /^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i.test(value);
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
@@ -55,7 +59,10 @@ function validSettings(settings: unknown): boolean {
   return Object.entries(settings).every(([key, value]) => {
     switch (key) {
       case 'autoEnable': case 'youtubeAutoEnable': case 'preTranslate':
+      case 'lockOriginalAudio': case 'nativeVideoLearning':
         return typeof value === 'boolean';
+      case 'secondaryTargetLang': case 'targetLang':
+        return language(value);
       case 'fontSizePercent': case 'sourceScalePercent': case 'translationScalePercent':
         return Number.isFinite(value);
       case 'bgOpacityPercent':
@@ -91,13 +98,18 @@ export function validYoutubeMessage(
           Number(msg.currentTimeMs) >= 0 && (msg.seeked === undefined || typeof msg.seeked === 'boolean');
       case 'caption-track-captured':
         return only('videoId', 'langCode', 'trackUrl', 'events', 'sourceKind', 'provisional',
-          'transcriptSchemaVersion', 'timingMode', 'originalPrimaryLang', 'manualSelection') &&
+          'transcriptSchemaVersion', 'timingMode', 'originalPrimaryLang', 'manualSelection', 'officialTarget') &&
+          (msg.officialTarget === undefined || language(msg.officialTarget)) &&
           text(msg.videoId) && text(msg.trackUrl, 32768) && text(msg.langCode ?? '') &&
           text(msg.originalPrimaryLang ?? '') && text(msg.sourceKind ?? '') && text(msg.timingMode ?? '') &&
           (msg.provisional === undefined || typeof msg.provisional === 'boolean') &&
           (msg.manualSelection === undefined || typeof msg.manualSelection === 'boolean') &&
           (msg.transcriptSchemaVersion === undefined || Number.isInteger(msg.transcriptSchemaVersion)) &&
           validEvents(msg.events);
+      case 'official-track-result':
+        return only('videoId', 'sourceTrackUrl', 'targetLang', 'events') &&
+          text(msg.videoId) && !!msg.videoId && text(msg.sourceTrackUrl, 32768) && !!msg.sourceTrackUrl &&
+          language(msg.targetLang) && validEvents(msg.events);
       case 'native-caption-style-update':
         return only('theme') && validTheme(msg.theme);
       default: return false;
@@ -115,7 +127,10 @@ export function validYoutubeMessage(
       return only('videoId') && text(msg.videoId ?? '');
     case 'active-cue-update':
       return only('cue') && record(msg.cue) && text(msg.cue.original, 65536) && text(msg.cue.translated, 65536) &&
-        text(msg.cue.targetLang ?? '') && (msg.cue.nativeTheme === undefined || validTheme(msg.cue.nativeTheme));
+        (msg.cue.targetLang === undefined || msg.cue.targetLang === '' || language(msg.cue.targetLang)) &&
+        (msg.cue.sourceLang === undefined || msg.cue.sourceLang === '' || language(msg.cue.sourceLang)) &&
+        (msg.cue.reversed === undefined || typeof msg.cue.reversed === 'boolean') &&
+        (msg.cue.nativeTheme === undefined || validTheme(msg.cue.nativeTheme));
     default: return false;
   }
 }

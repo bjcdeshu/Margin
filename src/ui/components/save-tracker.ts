@@ -1,3 +1,4 @@
+import { normalizeSubtitleLearningSettings } from '@shared/constants';
 import type { MarginConfig } from '@shared/types';
 
 export type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
@@ -94,6 +95,7 @@ export function normalizeConfigForSave(config: MarginConfig): MarginConfig {
     if (!Number.isFinite(n)) return fallback;
     return Math.max(50, Math.min(160, Math.round(n)));
   };
+  Object.assign(next.subtitles, normalizeSubtitleLearningSettings(next.targetLang, next.subtitles));
   next.subtitles.sourceScalePercent = clampSubScale(
     next.subtitles.sourceScalePercent,
     100,

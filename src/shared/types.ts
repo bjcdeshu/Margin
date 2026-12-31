@@ -194,15 +194,21 @@ export interface YoutubeNativeCaptionTheme {
 export interface SubtitleSettings {
   autoEnable: boolean;
   youtubeAutoEnable: boolean;
+  lockOriginalAudio?: boolean;
+  nativeVideoLearning?: boolean;
+  /** Learning language for videos in the user's primary target language. */
+  secondaryTargetLang?: string;
   preTranslate: boolean;
   displayMode: 'bilingual' | 'target-only' | 'source-only';
   fontSizePercent: number;
+  /** Learning line, including the translation in reversed bilingual cues. */
   sourceScalePercent: number;
+  /** Native line, including the original in reversed bilingual cues. */
   translationScalePercent: number;
   stylePreset: SubtitleStylePreset;
   /** `null` / `undefined` follows YouTube native caption background opacity (default 75%). */
   bgOpacityPercent?: number | null;
-  /** Optional secondary color differentiation for the translated line; `'follow'` matches native. */
+  /** Native line tint. `'follow'` inherits the player color. */
   translationTint?: SubtitleTranslationTint;
   position: 'bottom' | 'top';
 }
@@ -411,7 +417,10 @@ export interface MarginActiveCueState {
   startMs: number | null;
   endMs: number | null;
   mode: 'bilingual' | 'target-only' | 'source-only';
+  sourceLang?: string;
+  /** Effective translation language for this cue, after learning direction is resolved. */
   targetLang?: string;
+  reversed?: boolean;
   fontSizePercent: number;
   sourceScalePercent?: number;
   translationScalePercent?: number;
@@ -456,6 +465,8 @@ export interface YoutubeCaptionTrackRecord {
   timingMode?: 'explicit' | 'estimated';
   originalPrimaryLang?: string;
   manualSelection?: boolean;
+  /** Effective target of a pending official caption request for this source. */
+  officialTarget?: string;
 }
 
 export type YoutubeMainBridgeMessage =
@@ -463,6 +474,14 @@ export type YoutubeMainBridgeMessage =
       source: 'margin-yt-main';
       type: 'caption-track-captured';
     })
+  | {
+      source: 'margin-yt-main';
+      type: 'official-track-result';
+      videoId: string;
+      sourceTrackUrl: string;
+      targetLang: string;
+      events: YoutubeRawJson3Event[];
+    }
   | {
       source: 'margin-yt-main';
       type: 'playhead-tick';

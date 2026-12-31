@@ -1,4 +1,6 @@
 import { createBridgeNonce, validYoutubeMessage } from './bridge';
+import { resolveLearningPlan } from './learning-plan';
+import { selectOfficialTrack } from './official-track';
 import { BRAND } from '@shared/brand';
 import type {
   SubtitleSettings,
@@ -11,6 +13,7 @@ import { YoutubePipPlayer, type PipCapableVideoElement } from './pip-player';
 import {
   areYoutubeNativeThemesEqual,
   extractPrimaryYoutubeLang,
+  extractTimedTextTrackIdentity,
   normalizeYoutubeLangTag,
   extractYoutubeVideoId,
   isTimedTextUrl,
@@ -76,6 +79,15 @@ interface TimedTextResult {
   retryAfter?: string | null;
 }
 
+interface OfficialAttempt {
+  sourceTrackUrl: string;
+  targetLang: string;
+  key: string;
+  flight: Promise<YoutubeRawJson3Event[]>;
+  revision: number;
+  events?: YoutubeRawJson3Event[];
+}
+
 interface TimedTextLedger {
   attempted: Map<string, 'failed' | 'empty-signed' | 'usable' | '429' | 'timed-out'>;
   signedAttempts: Set<string>;
@@ -83,6 +95,7 @@ interface TimedTextLedger {
   flights: Map<string, Promise<YoutubeRawJson3Event[]>>;
   cooldownUntil: number;
   needsTranscript: boolean;
+  official?: OfficialAttempt;
 }
 
 function timedTextRetryDelay(header: string | null | undefined, now: number): number {
@@ -267,6 +280,7 @@ type YtPlayerElement = HTMLElement & {
   getOption?: (moduleName: string, optionName: string) => unknown;
   getAudioTrack?: () => unknown;
   getAvailableAudioTracks?: () => unknown;
+  setAudioTrack?: (track: unknown) => boolean;
   getSubtitlesUserSettings?: () => unknown;
   getVideoData?: () => { video_id?: string };
   getPlayerResponse?: () => YoutubePlayerResponseShape;
@@ -290,6 +304,7 @@ function extractAudioTrackDescriptor(
   trackObj: unknown,
   videoId: string,
 ): {
+  rawId: string;
   id: string;
   name: string;
   isDefault: boolean;
@@ -404,7 +419,8 @@ function extractAudioTrackDescriptor(
     });
   }
 
-  return { id, name, isDefault, isAutoDubbed, isOriginalHint, captionTracks };
+  const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+  return { rawId, id, name, isDefault, isAutoDubbed, isOriginalHint, captionTracks };
 }
 
 function getCaptionTrackIdentityKey(t: YoutubeCaptionTrackMeta): string {
@@ -614,6 +630,11 @@ export function createYoutubeMainController(
       : undefined;
 
   let subtitlesEnabled = true;
+  let subtitleSettings: (SubtitleSettings & { targetLang?: string }) | undefined;
+  let audioProbesStarted = false;
+  let audioHandedOff = false;
+  let observedAudioId = '';
+  let retainedSignedTracks: YoutubeCaptionTrackMeta[] = [];
   let activeIsolatedInstanceId = '';
   let isolatedInvalidated = false;
   let currentVideoId = '';
@@ -770,7 +791,7 @@ export function createYoutubeMainController(
       ...translatedRecords,
     ];
     for (const record of matchingRecords) {
-      postBridgeMessage({ ...record, source: BRAND.ytBridgeSourceMain, type: 'caption-track-captured' });
+      broadcastCapture(record);
     }
   }
 
@@ -878,6 +899,8 @@ export function createYoutubeMainController(
         trackUrl: rec.trackUrl,
         events: rec.events.map((ev: YoutubeRawJson3Event) => ({ ...ev })),
       };
+      // A pending request belongs only to the controller that started it.
+      delete cloned.officialTarget;
       if (!initialActiveVid || cloned.videoId === initialActiveVid) {
         if (isProvisionalYoutubeTrack(cloned) && hasCapturedBaseTrackForVideo(cloned.videoId)) continue;
         capturedTracksByUrl.delete(cloned.trackUrl);
@@ -904,6 +927,10 @@ export function createYoutubeMainController(
       transcriptAttemptedForVideo = '';
       transcriptRecheckScheduled = false;
       currentVideoId = nextVideoId;
+      audioProbesStarted = false;
+      audioHandedOff = false;
+      observedAudioId = '';
+      retainedSignedTracks = [];
       autoFetchAttemptedForVideo = '';
       unsignedHydrationRetryScheduledForVideo = '';
       fallbackInFlightForVideo = '';
@@ -936,6 +963,7 @@ export function createYoutubeMainController(
       }
       syncPlayerButtons();
       pipPlayer.clearCueImmediately();
+      startAudioProbes();
     }
     promoteStashedTracksForVideo(
       nextVideoId,
@@ -1113,10 +1141,84 @@ export function createYoutubeMainController(
     return playerResp;
   }
 
+  // Audio selection has no change event. Compare opaque player IDs, since two
+  // distinct renditions can expose the same nested language ID.
+  function observeAudioId(id: string): void {
+    if (!id) return;
+    if (observedAudioId && observedAudioId !== id) audioHandedOff = true;
+    observedAudioId = id;
+  }
+
+  // A synchronous switch can discard the only signed rendition URLs. Keep
+  // bounded fallbacks behind fresh player metadata, even when CC is off.
+  function retainAudioCaptions(videoId: string, captions: YoutubeCaptionTrackMeta[]): void {
+    const signed = new Map<string, YoutubeCaptionTrackMeta>();
+    for (const track of captions) {
+      if (!track.url || !extractPotParamsFromUrl(track.url)) continue;
+      // Active URLs precede alternatives and retained URLs from older reads.
+      if (!signed.size) rememberPotForVideo(videoId, track.url);
+      signed.set(track.url, track);
+      if (signed.size === MAX_STASHED_TRACKS_PER_VIDEO) break;
+    }
+    for (const track of retainedSignedTracks) {
+      if (signed.size === MAX_STASHED_TRACKS_PER_VIDEO) break;
+      if (track.url && !signed.has(track.url)) signed.set(track.url, track);
+    }
+    retainedSignedTracks = [...signed.values()];
+  }
+
+  function probeAudio(allowSwitch: boolean): void {
+    const videoId = currentVideoId;
+    if (destroyed || audioHandedOff || !videoId || !isPlaybackPage() ||
+        videoId !== resolveActiveYoutubeVideoId()) return;
+    const player = doc.getElementById('movie_player') as YtPlayerElement | null;
+    try {
+      const playerId = player?.getVideoData?.()?.video_id || player?.getPlayerResponse?.()?.videoDetails?.videoId;
+      if (!player || (playerId && playerId !== videoId)) return;
+      const active = extractAudioTrackDescriptor(player.getAudioTrack?.(), videoId);
+      if (!active?.rawId) return;
+      observeAudioId(active.rawId);
+      if (!allowSwitch || audioHandedOff || !player.setAudioTrack) return;
+      const available: unknown = player.getAvailableAudioTracks?.();
+      if (!Array.isArray(available)) return;
+      const tracks = available.map(raw => ({ raw, desc: extractAudioTrackDescriptor(raw, videoId) }));
+      const matching = tracks.find(t => t.desc?.rawId === active.rawId)?.desc;
+      if (active.isOriginalHint || (!active.isAutoDubbed && !matching?.isAutoDubbed)) return;
+      const originals = tracks.filter(({ desc }) => desc?.isOriginalHint && !desc.isAutoDubbed);
+      const original = originals[0];
+      if (originals.length !== 1 || !original.desc?.rawId || original.desc.rawId === active.rawId) return;
+
+      retainAudioCaptions(videoId, [
+        ...active.captionTracks, ...original.desc.captionTracks, ...tracks.flatMap(t => t.desc?.captionTracks ?? []),
+      ]);
+      audioHandedOff = true; // A rejected or throwing setter also consumes the one attempt.
+      if (player.setAudioTrack(original.raw) !== true || currentVideoId !== videoId || destroyed) return;
+      const readback = player.getAudioTrack?.();
+      if (!readback || typeof readback !== 'object' || !('id' in readback) || readback.id !== original.desc.rawId) return;
+      const refreshed = resolveOriginalAudioContext(player, null, videoId, readback);
+      retainAudioCaptions(videoId, refreshed.signedTracks);
+    } catch { /* Player APIs may be absent or mid-hydration. */ }
+  }
+
+  function startAudioProbes(): void {
+    if (audioProbesStarted || audioHandedOff || !currentVideoId ||
+        !subtitleSettings || subtitleSettings.lockOriginalAudio === false) return;
+    audioProbesStarted = true;
+    const generation = playbackGeneration;
+    const probe = () => {
+      if (generation === playbackGeneration && subtitleSettings && subtitleSettings.lockOriginalAudio !== false) {
+        probeAudio(true);
+      }
+    };
+    probe();
+    for (const delay of [300, 1000, 2500]) scheduleTrackedTimeout(probe, delay);
+  }
+
   function resolveOriginalAudioContext(
     moviePlayer: YtPlayerElement | null,
     playerResp: YoutubePlayerResponseShape | null,
     videoId: string,
+    confirmedAudio?: unknown,
   ): YoutubeOriginalAudioContext {
     let originalLang = '';
     let originalAudioTrackId = '';
@@ -1128,8 +1230,9 @@ export function createYoutubeMainController(
 
     // 1. Collect signed `pot=` caption track URLs & live audio track evidence from player APIs
     const playerAudioObjects: unknown[] = [];
+    let activeAudio: unknown;
     try {
-      const activeAudio = moviePlayer?.getAudioTrack?.();
+      activeAudio = confirmedAudio ?? moviePlayer?.getAudioTrack?.();
       if (activeAudio) playerAudioObjects.push(activeAudio);
     } catch {
       // Ignore player audio API errors
@@ -1150,6 +1253,8 @@ export function createYoutubeMainController(
     for (const rawAudio of playerAudioObjects) {
       const desc = extractAudioTrackDescriptor(rawAudio, videoId);
       if (!desc) continue;
+      if (!audioHandedOff && rawAudio === activeAudio && videoId === currentVideoId &&
+          playerResp?.videoDetails?.videoId === videoId) observeAudioId(desc.rawId);
       for (const ct of desc.captionTracks) {
         signedTracks.push(ct);
         if (videoId && ct.url) {
@@ -1296,7 +1401,7 @@ export function createYoutubeMainController(
       defaultCaptionTrackIndex,
       serverDefaultVssId,
       serverDefaultLang,
-      signedTracks,
+      signedTracks: videoId === currentVideoId ? [...signedTracks, ...retainedSignedTracks] : signedTracks,
     };
   }
 
@@ -1447,13 +1552,14 @@ export function createYoutubeMainController(
   }
 
   function noteTimedTextResult(videoId: string, url: string, ledger: TimedTextLedger,
-    status: number, events: YoutubeRawJson3Event[], retryAfter?: string | null): void {
+    status: number, events: YoutubeRawJson3Event[], retryAfter?: string | null, official = false): void {
     if (destroyed || ledgers.get(videoId) !== ledger) return;
     const signedEmpty = status === 200 && !events.length && Boolean(extractPotParamsFromUrl(url));
     if (status === 429) {
       const now = Date.now();
       ledger.cooldownUntil = Math.max(ledger.cooldownUntil, now + timedTextRetryDelay(retryAfter, now));
     }
+    if (official) return;
     ledger.attempted.set(canonicalKey(url), status === 429 ? '429' : signedEmpty ? 'empty-signed' : events.length ? 'usable' : 'failed');
     if (signedEmpty || status === 429) {
       ledger.needsTranscript = true;
@@ -1477,15 +1583,18 @@ export function createYoutubeMainController(
       timer = setTimeout(() => resolve(undefined), TIMEDTEXT_TIMEOUT_MS);
       pendingTimers.add(timer);
     });
-    const flight = Promise.race([work, deadline]).then((result) => {
+    const flight: Promise<YoutubeRawJson3Event[]> = Promise.race([work, deadline]).then((result) => {
       if (result === undefined) controller?.abort();
       if (destroyed || ledgers.get(videoId) !== ledger) return [];
+      const official = ledger.official?.flight === flight;
       if (result === undefined) {
-        ledger.attempted.set(key, 'timed-out');
-        ledger.needsTranscript = true;
-        tryRecoverTranscriptFallback(videoId);
+        if (!official) {
+          ledger.attempted.set(key, 'timed-out');
+          ledger.needsTranscript = true;
+          tryRecoverTranscriptFallback(videoId);
+        }
       } else if (result) {
-        noteTimedTextResult(videoId, url, ledger, result.status, result.events, result.retryAfter);
+        noteTimedTextResult(videoId, url, ledger, result.status, result.events, result.retryAfter, official);
         return result.events;
       }
       // A native request applies its own selection rules in observeRequest.
@@ -1499,25 +1608,34 @@ export function createYoutubeMainController(
     return flight;
   }
 
+  function manualTrackEvents(ledger: TimedTextLedger, key: string): YoutubeRawJson3Event[] | undefined {
+    const cached = ledger.reusableBase.get(key);
+    if (cached) return cached;
+    const official = ledger.official;
+    return official?.key === key && official.events?.length ? official.events : undefined;
+  }
+
   // One wire request per canonical key. Joiners independently re-check their own
   // generation and selection revision before ingesting the shared parsed events.
-  async function tryTimedTextCandidate(videoId: string, url: string, generation: number, revision: number,
-    options: { performance?: boolean; lockOriginalPrimary?: string; manual?: boolean } = {}): Promise<boolean> {
-    if (!originalFetchRef || !subtitlesEnabled || destroyed || generation !== playbackGeneration ||
-      revision !== selectionRevision || videoId !== resolveActiveYoutubeVideoId() ||
-      !isAllowedYoutubeTimedTextUrl(url, videoId, win.location.origin)) return false;
+  function timedTextFlight(videoId: string, url: string,
+    options: { performance?: boolean; manual?: boolean; official?: boolean }): Promise<YoutubeRawJson3Event[]> | undefined {
+    if (!originalFetchRef || !subtitlesEnabled || destroyed || videoId !== resolveActiveYoutubeVideoId() ||
+      !isAllowedYoutubeTimedTextUrl(url, videoId, win.location.origin)) return;
     const ledger = ledgerFor(videoId);
     const key = canonicalKey(url);
+    // Only an explicit menu selection can promote the secondary to a source.
+    if (!options.official && !options.manual && ledger.official?.key === key) return;
     let flight = ledger.flights.get(key);
-    if (!flight && options.manual && ledger.reusableBase.has(key)) {
-      flight = Promise.resolve(ledger.reusableBase.get(key)!);
+    if (!flight && options.manual) {
+      const cached = manualTrackEvents(ledger, key);
+      if (cached) return Promise.resolve(cached);
     }
     if (!flight) {
-      if (Date.now() < ledger.cooldownUntil || ledger.attempted.has(key)) return false;
-      if (extractPotParamsFromUrl(url)) {
+      if (Date.now() < ledger.cooldownUntil || ledger.attempted.has(key)) return;
+      if (!options.official && extractPotParamsFromUrl(url)) {
         // Reserve before dispatch so racing performance / correction / tlang
         // branches share the same strict budget. Native requests do not spend it.
-        if (ledger.signedAttempts.size >= MAX_SIGNED_ATTEMPTS_PER_VIDEO || ledger.signedAttempts.has(key)) return false;
+        if (ledger.signedAttempts.size >= MAX_SIGNED_ATTEMPTS_PER_VIDEO || ledger.signedAttempts.has(key)) return;
         ledger.signedAttempts.add(key);
       }
       const controller = options.performance ? undefined : new AbortController();
@@ -1535,6 +1653,14 @@ export function createYoutubeMainController(
       })();
       flight = registerTimedTextFlight(videoId, url, ledger, work, controller);
     }
+    return flight;
+  }
+
+  async function tryTimedTextCandidate(videoId: string, url: string, generation: number, revision: number,
+    options: { performance?: boolean; lockOriginalPrimary?: string; manual?: boolean } = {}): Promise<boolean> {
+    if (generation !== playbackGeneration || revision !== selectionRevision) return false;
+    const flight = timedTextFlight(videoId, url, options);
+    if (!flight) return false;
     const events = await flight;
     // A real response can be retained during disable, just like a native capture.
     // The isolated dispatch gate remains closed until the user re-enables subtitles.
@@ -1572,7 +1698,7 @@ export function createYoutubeMainController(
     }
 
     if (!commitOptions.suppressDirectBroadcast) {
-      postBridgeMessage({ ...record, source: BRAND.ytBridgeSourceMain, type: 'caption-track-captured' });
+      broadcastCapture(record);
     }
   }
 
@@ -1594,12 +1720,82 @@ export function createYoutubeMainController(
       if (!safeUrl) continue;
       const key = canonicalKey(safeUrl);
       const ledger = ledgerFor(videoId);
-      if (ledger.attempted.has(key) && !(manual && ledger.reusableBase.has(key))) continue;
+      if (!manual && ledger.official?.key === key) continue;
+      if (ledger.attempted.has(key) && !(manual && (ledger.flights.has(key) || manualTrackEvents(ledger, key)))) continue;
       if (!candidates.some((candidate) => canonicalKey(candidate) === key)) {
         candidates.push(safeUrl);
       }
     }
     return candidates;
+  }
+
+  function officialTargetFor(record: CapturedTrackRecord): string {
+    const settings = subtitleSettings;
+    if (!subtitlesEnabled || !settings?.targetLang || !isPlaybackPage() || record.videoId !== currentVideoId ||
+        record.trackUrl !== latestSourceTrackUrl || isProvisionalYoutubeTrack(record) ||
+        !record.events.length || !isAllowedYoutubeTimedTextUrl(record.trackUrl, record.videoId, win.location.origin) ||
+        hasTranslatedTrackParam(record.trackUrl)) return '';
+    const { effectiveTarget } = resolveLearningPlan(record.langCode, settings.targetLang, settings);
+    const source = extractPrimaryYoutubeLang(record.langCode);
+    return source && source !== extractPrimaryYoutubeLang(effectiveTarget) ? effectiveTarget : '';
+  }
+
+  function postOfficialResult(videoId: string, official: OfficialAttempt): void {
+    if (!official.events) return;
+    const { sourceTrackUrl, targetLang, events } = official;
+    postBridgeMessage({ source: BRAND.ytBridgeSourceMain, type: 'official-track-result',
+      videoId, sourceTrackUrl, targetLang, events });
+  }
+
+  function prepareOfficialTrack(record: CapturedTrackRecord): OfficialAttempt | undefined {
+    const { videoId, trackUrl: sourceTrackUrl } = record;
+    const targetLang = officialTargetFor(record);
+    if (!targetLang || videoId !== resolveActiveYoutubeVideoId()) return;
+    const ledger = ledgerFor(videoId);
+    if (ledger.official) {
+      const previous = ledger.official;
+      if (previous.targetLang !== targetLang ||
+          extractTimedTextTrackIdentity(previous.sourceTrackUrl) !== extractTimedTextTrackIdentity(sourceTrackUrl)) return;
+      // Bind the single secondary to the latest signature of this source.
+      previous.sourceTrackUrl = sourceTrackUrl;
+      previous.revision = selectionRevision;
+      return previous;
+    }
+    if (Date.now() < ledger.cooldownUntil) return;
+    const player = doc.getElementById('movie_player') as YtPlayerElement | null;
+    const response = getPlayerResponseForVideo(player, videoId);
+    const context = resolveOriginalAudioContext(player, response, videoId);
+    const tracks = mergePlayerCaptionTracks(
+      response?.captions?.playerCaptionsTracklistRenderer?.captionTracks ?? [], context.signedTracks,
+    );
+    const selected = selectOfficialTrack(tracks, targetLang);
+    const url = buildTrackFetchCandidates(selected, videoId, extractPotParamsFromUrl(sourceTrackUrl))
+      .find(candidate => extractPotParamsFromUrl(candidate) && canonicalKey(candidate) !== canonicalKey(sourceTrackUrl));
+    if (!url) return;
+    const flight = timedTextFlight(videoId, url, { official: true });
+    if (!flight) return;
+    const generation = playbackGeneration;
+    const official: OfficialAttempt = {
+      sourceTrackUrl, targetLang, key: canonicalKey(url), flight, revision: selectionRevision,
+    };
+    ledger.official = official;
+    void flight.then(events => {
+      if (destroyed || generation !== playbackGeneration || ledgers.get(videoId) !== ledger) return;
+      official.events = events;
+      if (official.revision === selectionRevision && videoId === resolveActiveYoutubeVideoId() &&
+          officialTargetFor({ ...record, trackUrl: official.sourceTrackUrl }) === targetLang) postOfficialResult(videoId, official);
+    });
+    return official;
+  }
+
+  function broadcastCapture(record: CapturedTrackRecord): void {
+    let official: OfficialAttempt | undefined;
+    try {
+      official = prepareOfficialTrack(record);
+    } catch { /* Malformed optional player metadata must never suppress the primary. */ }
+    postBridgeMessage({ ...record, source: BRAND.ytBridgeSourceMain, type: 'caption-track-captured',
+      ...(official ? { officialTarget: official.targetLang } : {}) });
+    if (official?.events) postOfficialResult(record.videoId, official);
   }
 
   function tryRecoverBaseTrackFromTlang(
@@ -1998,16 +2194,26 @@ export function createYoutubeMainController(
       if (!videoId) return;
       const ledger = ledgerFor(videoId);
       const key = canonicalKey(url);
-      let release: (() => void) | undefined;
+      let nativeFlight: Promise<YoutubeRawJson3Event[]> | undefined;
+      let release: ((result: TimedTextResult | null) => void) | undefined;
       if (!ledger.flights.has(key)) {
-        const native = new Promise<null>((resolve) => { release = () => resolve(null); });
-        registerTimedTextFlight(videoId, url, ledger, native);
+        const native = new Promise<TimedTextResult | null>((resolve) => { release = resolve; });
+        nativeFlight = registerTimedTextFlight(videoId, url, ledger, native);
       }
       return (status: number, raw: string, retry?: string | null, finalUrl?: string) => {
-        release?.();
         if (destroyed || status < 0 || ledgers.get(videoId) !== ledger ||
-          (finalUrl && !isAllowedYoutubeTimedTextUrl(finalUrl, videoId))) return;
+          (finalUrl && !isAllowedYoutubeTimedTextUrl(finalUrl, videoId))) {
+          release?.(null);
+          return;
+        }
         const events = status === 200 || status === 0 ? parseUsableYoutubeTimedTextEvents(raw) : [];
+        // An official waiter may have joined a native flight after dispatch.
+        // Subsequent native selections still go through normal manual handling.
+        if (release && nativeFlight === ledger.official?.flight) {
+          release({ status, events, retryAfter: retry });
+          return;
+        }
+        release?.(null);
         noteTimedTextResult(videoId, url, ledger, status, events, retry);
         if (events.length) handleCapturedTimedText(url, events);
       };
@@ -2159,7 +2365,8 @@ export function createYoutubeMainController(
   }
 
   function findRecentPerformanceTimedTextUrl(videoId: string): string {
-    const { attempted } = ledgerFor(videoId);
+    const { attempted, official } = ledgerFor(videoId);
+    const excluded = (key: string) => attempted.has(key) || official?.key === key;
     let fallbackTlangDerivedWithPot = '';
     let fallbackWithoutPot = '';
     try {
@@ -2187,14 +2394,14 @@ export function createYoutubeMainController(
                 pageOrigin,
                 videoId,
               );
-              if (derived && !attempted.has(canonicalKey(derived))) {
+              if (derived && !excluded(canonicalKey(derived))) {
                 fallbackTlangDerivedWithPot = derived;
               }
             }
             continue;
           }
 
-          if (attempted.has(canonicalKey(rawName))) {
+          if (excluded(canonicalKey(rawName))) {
             continue;
           }
           if (parsed.searchParams.get('pot')) {
@@ -3105,6 +3312,10 @@ export function createYoutubeMainController(
     const clickedGen = playbackGeneration;
 
     if (clickedCaptionMenuItem) {
+      // Capture phase runs before YouTube applies a menu selection, including
+      // a choice made before the first configured probe.
+      if (!currentVideoId) syncActiveVideoId(resolveActiveYoutubeVideoId());
+      probeAudio(false);
       lastCaptionMenuInteractionAt = Date.now();
       captionSigBeforeMenuClick = prevCaptionSig;
     }
@@ -3127,6 +3338,7 @@ export function createYoutubeMainController(
         clickedGen === playbackGeneration &&
         currentVideoId === clickedVideoId
       ) {
+        probeAudio(false);
         const nextMp = doc.getElementById('movie_player') as YtPlayerElement | null;
         const nextOpt = getActiveCaptionOptionFromPlayer(nextMp);
         const nextSig = getCaptionOptionSignature(nextOpt);
@@ -3248,6 +3460,7 @@ export function createYoutubeMainController(
       }
       activeIsolatedInstanceId = '';
       isolatedInvalidated = true;
+      subtitleSettings = undefined;
       subtitlesEnabled = false;
       cancelTranscriptRecovery();
       pipPlayer.clearCueImmediately();
@@ -3281,16 +3494,19 @@ export function createYoutubeMainController(
       if (data.instanceId) {
         activeIsolatedInstanceId = data.instanceId;
       }
-      const settings: SubtitleSettings = data.settings;
-      subtitlesEnabled = Boolean(settings.youtubeAutoEnable);
+      subtitleSettings = data.settings;
+      subtitlesEnabled = Boolean(subtitleSettings.youtubeAutoEnable);
       if (!subtitlesEnabled) cancelTranscriptRecovery();
-      pipPlayer.updateSettings(settings);
+      // The global native language is for planning. Active cues carry PiP's effective target.
+      const { targetLang: _nativeLanguage, ...pipSettings } = subtitleSettings;
+      pipPlayer.updateSettings(pipSettings);
       syncPlayerButtons();
       syncNativeCaptionStyleFromPlayer(true);
 
       const activeVid = resolveActiveYoutubeVideoId();
       if (activeVid) {
         syncActiveVideoId(activeVid, { broadcastPromoted: false });
+        startAudioProbes();
       }
       replayCapturedTracksForVideo(activeVid);
 

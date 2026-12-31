@@ -4,6 +4,7 @@ import type {
   ProviderConfig,
   ProviderPreset,
   SceneRoutingConfig,
+  SubtitleSettings,
   TranslationScene,
   WireProtocol,
 } from './types';
@@ -31,6 +32,36 @@ export const SUPPORTED_LANGUAGES: readonly LanguageEntry[] = [
   { code: 'vi', englishName: 'Vietnamese', nativeName: 'Tiếng Việt' },
   { code: 'th', englishName: 'Thai', nativeName: 'ไทย' },
 ] as const;
+
+function primaryLanguage(code: string): string {
+  return typeof code === 'string' ? code.trim().toLowerCase().split(/[-_]/, 1)[0] : '';
+}
+
+function isLearningLanguage(code: string, native: string): boolean {
+  return code !== 'auto' && primaryLanguage(code) !== native;
+}
+
+export function secondaryTargetLanguages(targetLang: string): LanguageEntry[] {
+  const native = primaryLanguage(targetLang);
+  return SUPPORTED_LANGUAGES.filter(({ code }) => isLearningLanguage(code, native));
+}
+
+export function normalizeSubtitleLearningSettings(
+  targetLang: string,
+  settings: Partial<SubtitleSettings>,
+) {
+  const raw = settings.secondaryTargetLang;
+  const code = typeof raw === 'string' ? raw.trim().replace(/_/g, '-').toLowerCase() : '';
+  const native = primaryLanguage(targetLang);
+  const selected = code && isLearningLanguage(code, native)
+    ? SUPPORTED_LANGUAGES.find((lang) => lang.code.toLowerCase() === code)
+    : undefined;
+  return {
+    lockOriginalAudio: settings.lockOriginalAudio !== false,
+    nativeVideoLearning: settings.nativeVideoLearning !== false,
+    secondaryTargetLang: selected?.code ?? (native === 'en' ? 'zh-CN' : 'en'),
+  };
+}
 
 export const LANGUAGE_ENGLISH_NAME_MAP: Readonly<Record<string, string>> = Object.fromEntries(
   SUPPORTED_LANGUAGES.map((l) => [l.code, l.englishName]),
@@ -322,12 +353,13 @@ export function createDefaultMarginConfig(): MarginConfig {
     thinkingPolicy: { mode: 'provider-default' },
   };
 
+  const targetLang = 'zh-CN';
   return {
     schemaVersion: 2,
     uiColorMode: 'paper',
     interfaceLang: 'zh-CN',
     sourceLang: 'auto',
-    targetLang: 'zh-CN',
+    targetLang,
     routing: {
       webpage: 'google-free',
       input: 'inherit',
@@ -377,6 +409,7 @@ export function createDefaultMarginConfig(): MarginConfig {
     subtitles: {
       autoEnable: true,
       youtubeAutoEnable: true,
+      ...normalizeSubtitleLearningSettings(targetLang, {}),
       preTranslate: true,
       displayMode: 'bilingual',
       fontSizePercent: 70,

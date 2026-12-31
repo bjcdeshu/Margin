@@ -2,6 +2,7 @@ import {
   BUILTIN_ASSISTANTS,
   PROVIDER_PRESETS,
   createDefaultMarginConfig,
+  normalizeSubtitleLearningSettings,
 } from '@shared/constants';
 import {
   isStrictTemperatureModel,
@@ -255,6 +256,16 @@ function normalizeTargetOrSourceLang(raw: unknown, fallback: string): string {
   if (lower === 'zh-tw' || lower === 'zh-hk' || lower === 'zh-hant') return 'zh-TW';
   if (lower === 'auto') return 'auto';
   return s;
+}
+
+function importSubtitleLearning(config: MarginConfig, raw: Record<string, unknown>) {
+  const sub = config.subtitles;
+  if (typeof raw.lockOriginalAudio === 'boolean') sub.lockOriginalAudio = raw.lockOriginalAudio;
+  if (typeof raw.nativeVideoLearning === 'boolean') sub.nativeVideoLearning = raw.nativeVideoLearning;
+  if (typeof raw.secondaryTargetLang === 'string') {
+    sub.secondaryTargetLang = normalizeTargetOrSourceLang(raw.secondaryTargetLang, '');
+  }
+  Object.assign(sub, normalizeSubtitleLearningSettings(config.targetLang, sub));
 }
 
 function detectAssistantCodec(raw: Record<string, unknown>): PromptCodecId {
@@ -1434,6 +1445,7 @@ function importNativeMarginV2(
     config.hover.delayMs = toPositiveInt(hov.delayMs, config.hover.delayMs);
   }
 
+  importSubtitleLearning(config, isPlainObject(raw.subtitles) ? raw.subtitles : {});
   if (isPlainObject(raw.subtitles)) {
     const sub = raw.subtitles;
     if (typeof sub.autoEnable === 'boolean') config.subtitles.autoEnable = sub.autoEnable;
@@ -1847,6 +1859,7 @@ export function importLegacyConfig(
   if (isPlainObject(raw.subtitleRule)) {
     Object.assign(subtitleRule, raw.subtitleRule);
   }
+  importSubtitleLearning(config, subtitleRule);
   if (subtitleRule.autoEnableSubtitle !== undefined) {
     config.subtitles.autoEnable = Boolean(subtitleRule.autoEnableSubtitle);
   }

@@ -4,6 +4,7 @@ import {
   cloneAssistantConfig,
   cloneBuiltinAssistants,
   createDefaultMarginConfig,
+  normalizeSubtitleLearningSettings,
 } from './constants';
 import type {
   AssistantConfig,
@@ -106,6 +107,17 @@ function clampSubtitleScale(value: unknown, fallback: number): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(50, Math.min(160, Math.round(n)));
+}
+
+function normalizedSubtitles(config: MarginConfig) {
+  const subtitles = config.subtitles ?? createDefaultMarginConfig().subtitles;
+  const learning = normalizeSubtitleLearningSettings(config.targetLang, subtitles);
+  if (
+    subtitles.lockOriginalAudio === learning.lockOriginalAudio &&
+    subtitles.nativeVideoLearning === learning.nativeVideoLearning &&
+    subtitles.secondaryTargetLang === learning.secondaryTargetLang
+  ) return subtitles;
+  return { ...subtitles, ...learning };
 }
 
 function backfillScenePromptsOnAssistant(ast: AssistantConfig): boolean {
@@ -228,6 +240,12 @@ export function backfillStoredConfig(stored: MarginConfig): {
       };
       mutated = true;
     }
+  }
+
+  const subtitles = normalizedSubtitles(stored);
+  if (stored.subtitles !== subtitles) {
+    stored.subtitles = subtitles;
+    mutated = true;
   }
 
   // 2. Webpage auto-translate mode & language list backfill (v2.2.0 default: `'foreign'`)
@@ -370,13 +388,16 @@ async function readAndBackfillMarginConfigUnlocked(): Promise<MarginConfig> {
   return config;
 }
 
-async function saveMarginConfigUnlocked(config: MarginConfig): Promise<void> {
+async function saveMarginConfigUnlocked(input: MarginConfig): Promise<MarginConfig> {
+  const subtitles = normalizedSubtitles(input);
+  const config = subtitles === input.subtitles ? input : { ...input, subtitles };
   await rawSet(BRAND.storageKeyConfig, config);
   if (!hasChromeStorage()) {
     for (const listener of memoryListeners) {
       listener(clonePlainValue(config));
     }
   }
+  return config;
 }
 
 export async function getMarginConfig(): Promise<MarginConfig> {
@@ -399,9 +420,7 @@ export async function getMarginConfig(): Promise<MarginConfig> {
 }
 
 export async function saveMarginConfig(config: MarginConfig): Promise<void> {
-  return withStorageKeyLock(BRAND.storageKeyConfig, () =>
-    saveMarginConfigUnlocked(config),
-  );
+  await withStorageKeyLock(BRAND.storageKeyConfig, () => saveMarginConfigUnlocked(config));
 }
 
 export async function updateMarginConfig(
@@ -411,8 +430,7 @@ export async function updateMarginConfig(
     const current = await readAndBackfillMarginConfigUnlocked();
     const draft = clonePlainValue(current);
     const next = mutator(draft) ?? draft;
-    await saveMarginConfigUnlocked(next);
-    return next;
+    return saveMarginConfigUnlocked(next);
   });
 }
 

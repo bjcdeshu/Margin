@@ -385,6 +385,9 @@ describe('importLegacyConfig — full structural replica of user v1 config', () 
     expect(config.subtitles).toEqual({
       autoEnable: true,
       youtubeAutoEnable: true,
+      lockOriginalAudio: true,
+      nativeVideoLearning: true,
+      secondaryTargetLang: 'en',
       preTranslate: true,
       displayMode: 'bilingual',
       fontSizePercent: 70,

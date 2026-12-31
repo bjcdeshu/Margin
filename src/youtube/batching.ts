@@ -282,6 +282,8 @@ export function applySubtitleBatchResponse(
     const targetCueIndex = idToCueIndex.get(item.id);
     if (targetCueIndex === undefined) continue;
     if (targetCueIndex < 0 || targetCueIndex >= cues.length) continue;
+    // An official result may already have filled this slot while AI was in flight.
+    if (cues[targetCueIndex].trans) continue;
 
     const cleaned = cleanTranslatedCueText(item.trans);
     if (item.partial || !isUsableSubtitleTranslation(cues[targetCueIndex].text, cleaned, targetLang)) continue;
@@ -481,6 +483,7 @@ export class SubtitleBatchScheduler {
   }
 
   public configure(next: Partial<SubtitleSchedulerConfig>): void {
+    const prevFromLang = this.config.fromLang;
     const prevToLang = this.config.toLang;
     const prevProviderId = this.config.providerId;
     this.config = {
@@ -499,11 +502,11 @@ export class SubtitleBatchScheduler {
       clearTimeout(this.wakeTimer);
       this.wakeTimer = undefined;
     }
-    // If target language or provider changed mid-video, re-translate current cues
+    // A translation is only reusable for the same source, target and provider.
     if (
       this.cues.length > 0 &&
-      ((next.toLang && next.toLang !== prevToLang) ||
-        (next.providerId !== undefined && next.providerId !== prevProviderId))
+      (this.config.fromLang !== prevFromLang || this.config.toLang !== prevToLang ||
+        this.config.providerId !== prevProviderId)
     ) {
       const stripped = this.cues.map(({ trans: _ignored, ...rest }) => ({ ...rest }));
       this.loadCues(this.videoKey, stripped, this.playheadMs, this.sourceLangHint);
@@ -536,6 +539,24 @@ export class SubtitleBatchScheduler {
       delete copy.trans;
     }
     return copy;
+  }
+
+  // A late official track can arrive while a batch is translating several gaps.
+  // Keep that batch alive for the remaining slots and never replace completed AI.
+  public fillMissingTranslations(aligned: readonly SubtitleCue[]): number {
+    if (aligned.length !== this.cues.length) return 0;
+    let filled = 0;
+    for (let i = 0; i < aligned.length; i++) {
+      const cue = this.cues[i];
+      const match = aligned[i];
+      if (cue.trans || !match.trans || cue.tStartMs !== match.tStartMs || cue.text !== match.text) continue;
+      const trans = cleanTranslatedCueText(match.trans);
+      if (!isUsableSubtitleTranslation(cue.text, trans, this.config.toLang)) continue;
+      this.cues[i] = { ...cue, trans };
+      this.statuses[i] = 'done';
+      filled++;
+    }
+    return filled;
   }
 
   /**
@@ -884,6 +905,7 @@ export class SubtitleBatchScheduler {
         if (activeSession !== this.sessionId || signal.aborted) return;
         if (this.handleQueueExpiry(err, built.cueIndices) || this.pauseForCooldown(err)) return;
         for (const idx of built.cueIndices) {
+          if (this.cues[idx]?.trans) continue;
           this.failureCounts[idx] = (this.failureCounts[idx] ?? 0) + 1;
           this.statuses[idx] = 'failed';
         }
