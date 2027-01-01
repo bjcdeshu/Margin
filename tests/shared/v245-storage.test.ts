@@ -64,4 +64,9 @@ it('never logs unpositioned hosts; serializes corner-only LRU across tabs', asyn
   expect(rows).toHaveLength(200);
   expect(rows.slice(0, 2)).toEqual([['new.example', 'bottom-left'], ['0.example', 'top-right']]);
   expect(await statusPosition('1.example')).toBeUndefined();
+  await statusPosition('0.example', 'bottom-center');
+  expect(await statusPosition('0.example')).toBe('bottom-center');
+  expect(await statusPosition('0.example', 'top-center' as never)).toBeUndefined();
+  expect(await statusPosition('0.example')).toBe('bottom-center');
+  expect(data['margin:status-pill-pos:v1']).toHaveLength(200);
 });

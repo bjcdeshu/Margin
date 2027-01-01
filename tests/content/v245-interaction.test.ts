@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { createDefaultMarginConfig } from '@shared/constants';
 import type { TranslateBatchResponse } from '@shared/types';
-import { bindStatusPosition, defaultCorner } from '../../src/content/status-position';
+import { bindStatusPosition } from '../../src/content/status-position';
 import { InputQuickTranslator } from '../../src/content/input-translate';
 import { HoverTranslator } from '../../src/content/hover-translate';
 import { MarginContentController } from '../../src/content';
@@ -16,12 +16,13 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('matches only X and Twitter host boundaries', () => {
-  for (const host of ['x.com', 'm.x.com', 'Twitter.com', 'mobile.twitter.com'])
-    expect(defaultCorner(host)).toBe('bottom-left');
-  for (const host of ['xx.com', 'x.com.example', 'not-twitter.com', ''])
-    expect(defaultCorner(host)).toBe('bottom-right');
-});
+it.each(['x.com', 'm.x.com', 'twitter.com', 'mobile.twitter.com', 'instagram.com', 'example.org'])
+  ('defaults to bottom center on %s', host => {
+    const pill = document.createElement('div');
+    const placement = bindStatusPosition(pill, 'https://' + host + '/home');
+    expect(pill.dataset.corner).toBe('bottom-center');
+    placement.destroy();
+  });
 
 function positionFixture() {
   const sendMessage = vi.fn(async (_payload: unknown) => ({ corner: 'bottom-right' }));
@@ -71,41 +72,181 @@ it('excludes buttons, captures, thresholds, coalesces frames, cancels and snaps 
   handle.destroy();
 });
 
-it('rejects forged keys and never lets late storage override manual placement', async () => {
+it('walks all five slots by keyboard and ignores late storage, forged keys and keys after teardown', async () => {
   const { handle, pill, key, sendMessage } = positionFixture();
   pill.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }));
-  expect(pill.dataset.corner).toBe('bottom-left');
-  key('ArrowUp'); key('ArrowRight'); key('ArrowDown'); key('ArrowLeft');
-  await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(5));
-  expect(pill.dataset.corner).toBe('bottom-left');
+  expect(pill.dataset.corner).toBe('bottom-center');
+  for (const [direction, expected] of [
+    ['Left', 'bottom-left'], ['Up', 'top-left'], ['Right', 'top-right'],
+    ['Down', 'bottom-right'], ['Left', 'bottom-center'],
+  ]) {
+    key('Arrow' + direction);
+    expect(pill.dataset.corner).toBe(expected);
+  }
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(pill.dataset.corner).toBe('bottom-center');
+  expect(sendMessage).toHaveBeenLastCalledWith({ type: 'margin:status-position', hostname: 'x.com', corner: 'bottom-center' });
   handle.destroy();
   key('ArrowRight');
-  expect(sendMessage).toHaveBeenCalledTimes(5);
+  expect(sendMessage).toHaveBeenCalledTimes(6);
 });
 
-it('keeps the existing live status, fullscreen suppression and 1.4s completion lifecycle', () => {
+it('snaps to the nearest of five slot centers and restores old corner preferences', async () => {
+  const { handle, pill, pointer } = positionFixture();
+  await vi.waitFor(() => expect(pill.dataset.corner).toBe('bottom-right'));
+  for (const [x, y, expected] of [
+    [-100, -100, 'top-left'], [9999, -100, 'top-right'], [-100, 9999, 'bottom-left'],
+    [9999, 9999, 'bottom-right'], [window.innerWidth / 2 - 58, 9999, 'bottom-center'],
+  ] as const) {
+    pointer('pointerdown', 20, 20);
+    pointer('pointerup', x, y);
+    expect(pill.dataset.corner).toBe(expected);
+    expect(pill.dataset.dragging).toBeUndefined();
+  }
+  handle.destroy();
+});
+
+function startProgress() {
   vi.useFakeTimers();
-  const renderer = new WebpageRenderer({ config: createDefaultMarginConfig(), getUrl: () => 'https://mobile.twitter.com/home' });
+  const config = createDefaultMarginConfig();
+  config.interfaceLang = 'en';
+  config.uiColorMode = 'system';
+  const renderer = new WebpageRenderer({ config, getUrl: () => 'https://mobile.twitter.com/home' });
   renderer['active'] = true;
-  renderer['sessionDoneBlocks'] = 1;
-  renderer['refreshStatusPill']();
+  renderer['sessionDoneBlocks'] = 30;
+  renderer['sessionTotalBlocks'] = 47;
+  renderer['inFlightBlockSet'].add(document.body);
+  const refresh = () => renderer['refreshStatusPill']();
+  const finish = () => {
+    renderer['inFlightBlockSet'].clear();
+    renderer['sessionDoneBlocks'] = 47;
+    refresh();
+  };
+  refresh();
+  return { renderer, refresh, finish };
+}
+
+it.each(['finish', 'stop', 'destroy'])('keeps sub-400ms work silent on %s and cancels pending show', action => {
+  const { renderer, finish, refresh } = startProgress();
+  vi.advanceTimersByTime(399);
+  expect(renderer['statusHost']).toBeNull();
+  if (action === 'finish') { finish(); refresh(); }
+  else if (action === 'stop') renderer.stop();
+  else renderer.destroy();
+  expect(renderer['statusShowTimer']).toBeUndefined();
+  vi.advanceTimersByTime(1500);
+  expect(document.querySelector('[data-margin-host="page-status"]')).toBeNull();
+  renderer.destroy();
+});
+
+it('shows compact progress at 400ms, respects fullscreen and fades once at 800ms', () => {
+  const { renderer, refresh, finish } = startProgress();
+  vi.advanceTimersByTime(399);
+  refresh();
+  expect(renderer['statusHost']).toBeNull();
+  vi.advanceTimersByTime(1);
   const host = document.querySelector<HTMLElement>('[data-margin-host="page-status"]')!;
   const pill = host.shadowRoot!.querySelector<HTMLElement>('[role="status"]')!;
   expect(pill.getAttribute('aria-live')).toBe('polite');
   expect(pill.getAttribute('aria-label')).toBeTruthy();
   expect(pill.tabIndex).toBe(0);
-  expect(pill.dataset.corner).toBe('bottom-left');
+  expect(pill.dataset.corner).toBe('bottom-center');
+  expect(pill.querySelector('.label')?.textContent).toBe('30/47');
+  expect(pill.querySelector('.stop-icon')?.textContent).toBe('■');
+  expect(pill.querySelector('.action-btn')?.getAttribute('aria-label')).toBe('Stop translation');
+  expect(pill.querySelector('.action-copy')?.textContent).toBe('Stop');
+  const css = host.shadowRoot!.querySelector('style')!.textContent;
+  expect(css).toContain('.status-pill:hover [data-action="stop"] .action-copy');
+  expect(css).toContain('[data-action="stop"]:focus .action-copy');
   Object.defineProperty(document, 'fullscreenElement', { value: document.body, configurable: true });
   document.dispatchEvent(new Event('fullscreenchange'));
   expect(host.dataset.marginFullscreenHidden).toBe('true');
+  expect(renderer['stopStatusScroll']).toBeUndefined();
   Reflect.deleteProperty(document, 'fullscreenElement');
   document.dispatchEvent(new Event('fullscreenchange'));
   expect(host.dataset.marginFullscreenHidden).toBeUndefined();
-  vi.advanceTimersByTime(1399);
+  expect(renderer['stopStatusScroll']).toBeTypeOf('function');
+  renderer.updateConfig({ ...renderer['config'], interfaceLang: 'zh-CN' });
+  expect(pill.querySelector('.action-btn')?.getAttribute('aria-label')).toBe('停止翻译');
+  expect(pill.querySelector('.action-copy')?.textContent).toBe('停止');
+  finish();
+  expect(pill.querySelector('.label')?.textContent).toBe('✓ 47');
+  expect(pill.dataset.tone).toBe('done');
+  vi.advanceTimersByTime(799);
+  refresh();
   expect(pill.hidden).toBe(false);
   vi.advanceTimersByTime(1);
   expect(pill.hidden).toBe(true);
   renderer.destroy();
+});
+
+it('restores clarity 220ms after the last scroll, protects interaction and detaches on stop', () => {
+  const { renderer, refresh, finish } = startProgress();
+  vi.advanceTimersByTime(400);
+  const pill = renderer['statusPillEl']!;
+  const scroll = () => window.dispatchEvent(new Event('scroll'));
+  scroll(); vi.advanceTimersByTime(100); scroll(); vi.advanceTimersByTime(219);
+  expect(pill.dataset.scrolling).toBe('true');
+  vi.advanceTimersByTime(1);
+  expect(pill.dataset.scrolling).toBeUndefined();
+  scroll();
+  pill.dispatchEvent(new PointerEvent('pointerenter'));
+  scroll();
+  expect(pill.dataset.scrolling).toBeUndefined();
+  pill.dispatchEvent(new PointerEvent('pointerleave'));
+  pill.dataset.dragging = 'true';
+  scroll();
+  expect(pill.dataset.scrolling).toBeUndefined();
+  delete pill.dataset.dragging;
+  const button = pill.querySelector('button')!;
+  button.focus(); scroll();
+  expect(pill.dataset.scrolling).toBeUndefined();
+  button.blur(); scroll();
+  expect(pill.dataset.scrolling).toBe('true');
+  finish();
+  expect(pill.dataset.scrolling).toBeUndefined();
+  renderer['inFlightBlockSet'].add(document.body);
+  refresh();
+  vi.advanceTimersByTime(800);
+  expect(pill.hidden).toBe(false);
+  expect(pill.dataset.tone).toBe('progress');
+  dispatchTrusted(button);
+  expect(pill.hidden).toBe(true);
+  scroll();
+  expect(pill.dataset.scrolling).toBeUndefined();
+  expect(renderer['stopStatusScroll']).toBeUndefined();
+  renderer.destroy();
+});
+
+it('adapts the paper surface to body, root, translucent paint and system fallback', () => {
+  const { renderer, refresh } = startProgress();
+  const media = window.matchMedia('(prefers-color-scheme: dark)');
+  vi.spyOn(window, 'matchMedia').mockReturnValue({ ...media, matches: true } as MediaQueryList);
+  const root = document.documentElement;
+  try {
+    root.style.backgroundColor = 'rgb(250, 250, 250)';
+    document.body.style.backgroundColor = 'rgb(15, 15, 15)';
+    vi.advanceTimersByTime(400);
+    const host = renderer['statusHost']!;
+    expect(host.dataset.displayMode).toBe('night');
+    document.body.style.backgroundColor = 'rgba(0, 0, 0, 0.1)';
+    refresh();
+    expect(host.dataset.displayMode).toBe('paper');
+    document.body.style.backgroundColor = 'transparent';
+    root.style.backgroundColor = 'rgb(20, 20, 20)';
+    renderer['syncHostThemeStyles']();
+    expect(host.dataset.displayMode).toBe('night');
+    root.style.backgroundColor = 'transparent';
+    refresh();
+    expect(host.dataset.displayMode).toBe('night');
+    renderer.updateConfig({ ...renderer['config'], uiColorMode: 'paper' });
+    expect(host.dataset.displayMode).toBe('paper');
+  } finally {
+    document.body.style.backgroundColor = '';
+    root.style.backgroundColor = '';
+    renderer.destroy();
+  }
 });
 
 it.each([false, true])('discards late input results after tab blur despite unchanged activeElement (error=%s)', async fail => {

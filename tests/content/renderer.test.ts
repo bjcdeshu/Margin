@@ -1494,6 +1494,39 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     controller.destroy();
   });
 
+  it('expands a fast error immediately, protects it from scroll dimming, retries in place and dismisses', async () => {
+    vi.useFakeTimers();
+    const block = document.createElement('p');
+    block.textContent = 'This paragraph triggers a temporary error during translation.';
+    document.body.append(block);
+    const config = createDefaultMarginConfig();
+    config.interfaceLang = 'en';
+    let requests = 0;
+    const renderer = new WebpageRenderer({ config, transport: async req => {
+      requests++;
+      return { ok: false, requestId: req.requestId, providerId: 'google-free', model: 'gtx', items: [],
+        error: { code: 'HTTP_503', message: 'Overloaded', retryable: true }, diagnostic: makeMockDiagnostic() };
+    } });
+    await renderer.translateWholePage();
+    const pill = renderer['statusPillEl']!;
+    expect(pill.dataset.tone).toBe('error');
+    expect(pill.querySelector('.label')?.textContent).toContain('Overloaded');
+    window.dispatchEvent(new Event('scroll'));
+    expect(pill.dataset.scrolling).toBeUndefined();
+    const action = pill.querySelector<HTMLButtonElement>('.action-btn')!;
+    expect(action.querySelector('.action-copy')?.textContent).toBe('Retry');
+    dispatchTrusted(action);
+    expect(requests).toBe(2);
+    expect(pill.hidden).toBe(false);
+    expect(pill.dataset.tone).toBe('progress');
+    await vi.advanceTimersByTimeAsync(500);
+    expect(renderer['statusPillEl']).toBe(pill);
+    expect(pill.dataset.tone).toBe('error');
+    dispatchTrusted(pill.querySelector('.close-btn')!);
+    expect(pill.hidden).toBe(true);
+    renderer.destroy();
+  });
+
   it('mounts proportional warm-paper shimmer, streams 60fps partial: true tokens via single Text node with rAF coalescing (never caching partials), and reconstructs rich <mN> DOM on finalize', async () => {
     expect(WEBPAGE_INJECTED_CSS).toContain('.margin-shimmer-line');
     expect(WEBPAGE_INJECTED_CSS).toContain('prefers-reduced-motion: reduce');
@@ -1555,6 +1588,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
         },
       });
 
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       renderer.enablePageTranslation();
 
       // 1. Hero Wave 0 mounts proportional warm-paper shimmer (1 line 58% vs 2 lines 88% + 54%, zero "正在翻译…" text)
@@ -1581,11 +1615,13 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
       expect(longLines[0]?.style.width).toBe('88%');
       expect(longLines[1]?.style.width).toBe('54%');
 
+      expect(document.querySelector('[data-margin-host="page-status"]')).toBeNull();
+      vi.advanceTimersByTime(400);
       const pillHost = document.querySelector('[data-margin-host="page-status"]')!;
       const pillEl = pillHost.shadowRoot!.querySelector(
         '[data-testid="margin-status-pill"]',
       )!;
-      expect(pillEl.getAttribute('data-quiet')).toBeNull();
+      expect(pillEl.getAttribute('data-tone')).toBe('progress');
 
       // 2. Leading-edge (0ms) first partial update strips <m0> tags, unclamps ancestor, and mounts a single Text node
       emitStreamItem({
@@ -1677,7 +1713,8 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
       expect(richLink.href).toBe('https://margin.dev/docs');
       expect(richLink.textContent).toBe('完整流式文档');
       expect(cache.size).toBe(2);
-      expect(pillEl.getAttribute('data-quiet')).toBe('true');
+      expect(pillEl.getAttribute('data-tone')).toBe('done');
+      expect(pillEl.querySelector('.label')?.textContent).toBe('✓ 2');
 
       renderer.destroy();
     } finally {
@@ -3516,8 +3553,9 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
       },
     });
 
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const essayDonePromise = essayRenderer.translateWholePage();
-    await new Promise((r) => setTimeout(r, 20));
+    await vi.advanceTimersByTimeAsync(400);
 
     // Multiple batches dispatched, each strictly <= maxCharsPerBatch (2600)
     expect(essayBatchSizes.length).toBeGreaterThanOrEqual(6);
@@ -3541,7 +3579,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     const pillHost = document.querySelector('[data-margin-host="page-status"]');
     const pillLabel =
       pillHost?.shadowRoot?.querySelector('.label')?.textContent ?? '';
-    expect(pillLabel).toContain('30');
+    expect(pillLabel).toBe('✓ 30');
 
     essayRenderer.destroy();
   });

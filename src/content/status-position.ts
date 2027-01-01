@@ -1,8 +1,26 @@
 import { sendRuntimeMessage } from '@shared/messaging';
 import type { StatusCorner } from '@shared/types';
 
-export function defaultCorner(host: string): StatusCorner {
-  return /(^|\.)(x|twitter)\.com\.?$/i.test(host) ? 'bottom-left' : 'bottom-right';
+const DEFAULT_POSITION: StatusCorner = 'bottom-center';
+
+// Compare actual slot centers, not just quadrants: the lower middle also
+// wins for drops near the center of a wide, shallow viewport.
+function nearestPosition(drag: Drag, win: Window): StatusCorner {
+  const width = Math.max(0, win.innerWidth - drag.rect.width - 36);
+  const height = Math.max(0, win.innerHeight - drag.rect.height - 36);
+  const x = drag.x - 18;
+  const y = drag.y - 18;
+  const slots: [StatusCorner, number, number][] = [
+    ['bottom-center', width / 2, height], ['bottom-left', 0, height],
+    ['bottom-right', width, height], ['top-left', 0, 0], ['top-right', width, 0],
+  ];
+  let best: StatusCorner = DEFAULT_POSITION;
+  let distance = Infinity;
+  for (const [slot, sx, sy] of slots) {
+    const d = (x - sx) ** 2 + (y - sy) ** 2;
+    if (d < distance) { best = slot; distance = d; }
+  }
+  return best;
 }
 
 interface Drag {
@@ -20,7 +38,7 @@ export function bindStatusPosition(pill: HTMLElement, url: string) {
   const win = pill.ownerDocument.defaultView!;
   let hostname = '';
   try { hostname = new URL(url).hostname; } catch { /* detached documents */ }
-  let corner = defaultCorner(hostname);
+  let corner: StatusCorner = DEFAULT_POSITION;
   let drag: Drag | undefined;
   let frame: number | undefined;
   let manual = false;
@@ -34,7 +52,7 @@ export function bindStatusPosition(pill: HTMLElement, url: string) {
     corner = next;
     pill.dataset.corner = next;
     pill.style.inset = '';
-    pill.style.cursor = '';
+    delete pill.dataset.dragging;
   }
   snap(corner);
   if (hostname) void store().then(result => {
@@ -69,7 +87,7 @@ export function bindStatusPosition(pill: HTMLElement, url: string) {
     if (frame === undefined) frame = win.requestAnimationFrame(() => {
       frame = undefined;
       if (!drag) return;
-      pill.style.cursor = 'grabbing';
+      pill.dataset.dragging = 'true';
       pill.style.inset = `${drag.y}px auto auto ${drag.x}px`;
     });
   }
@@ -86,9 +104,7 @@ export function bindStatusPosition(pill: HTMLElement, url: string) {
     if (!ev.isTrusted || drag?.id !== ev.pointerId) return;
     move(ev);
     if (!drag.moved) return cancel();
-    const left = drag.x + drag.rect.width / 2 < win.innerWidth / 2;
-    const top = drag.y + drag.rect.height / 2 < win.innerHeight / 2;
-    commit(`${top ? 'top' : 'bottom'}-${left ? 'left' : 'right'}`);
+    commit(nearestPosition(drag, win));
   }, { signal });
   for (const event of ['pointercancel', 'lostpointercapture'] as const) {
     pill.addEventListener(event, ev => { if (drag?.id === ev.pointerId) cancel(); }, { signal });
@@ -101,10 +117,10 @@ export function bindStatusPosition(pill: HTMLElement, url: string) {
     let next: StatusCorner | undefined;
     switch (ev.key) {
       case 'Escape': if (!drag) return; break;
-      case 'ArrowLeft': next = top ? 'top-left' : 'bottom-left'; break;
-      case 'ArrowRight': next = top ? 'top-right' : 'bottom-right'; break;
+      case 'ArrowLeft': next = top ? 'top-left' : corner === 'bottom-right' ? DEFAULT_POSITION : 'bottom-left'; break;
+      case 'ArrowRight': next = top ? 'top-right' : corner === 'bottom-left' ? DEFAULT_POSITION : 'bottom-right'; break;
       case 'ArrowUp': next = left ? 'top-left' : 'top-right'; break;
-      case 'ArrowDown': next = left ? 'bottom-left' : 'bottom-right'; break;
+      case 'ArrowDown': next = top ? (left ? 'bottom-left' : 'bottom-right') : corner; break;
       default: return;
     }
     ev.preventDefault();

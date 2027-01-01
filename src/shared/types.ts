@@ -522,7 +522,7 @@ export interface TranslationCacheStatsResponse {
   dbAvailable: boolean;
 }
 
-export type StatusCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+export type StatusCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-center' | 'bottom-right';
 
 export type RuntimeRpcRequest =
   | { type: 'margin:status-position'; hostname: string; corner?: StatusCorner }

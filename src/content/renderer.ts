@@ -346,188 +346,144 @@ html[data-margin-mask-revealed="true"] .margin-trans-root[data-margin-theme="mas
 const PAGE_STATUS_PILL_CSS = /* css */ `
 ${SHADOW_HOST_RESET_CSS}
 
-.status-pill,
-.margin-status-pill {
+.status-pill {
   position: fixed;
   right: 18px;
   bottom: 18px;
   z-index: 2147483644;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   box-sizing: border-box;
-  max-width: min(420px, calc(100vw - 36px));
+  width: max-content;
+  max-width: min(390px, calc(100vw - 36px));
   max-height: max(28px, calc(100vh - 36px));
-  overflow: hidden;
   touch-action: none;
   cursor: grab;
-  padding: 6px 12px;
-  background: rgba(251, 250, 246, 0.94);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
-  color: #1c1914;
-  border: 1px solid rgba(28, 25, 20, 0.08);
+  padding: 1px 2px 1px 10px;
+  background: rgba(251, 249, 242, 0.87);
+  backdrop-filter: blur(14px) saturate(115%);
+  color: #393126;
+  border: 1px solid rgba(86, 65, 36, 0.14);
   border-radius: 999px;
-  box-shadow:
-    0 6px 20px rgba(28, 25, 20, 0.08),
-    0 1px 2px rgba(28, 25, 20, 0.04);
+  box-shadow: 0 2px 10px rgba(48, 34, 13, 0.11);
   font-size: 12px;
   line-height: 18px;
-  font-variant-numeric: tabular-nums;
   pointer-events: auto;
   user-select: none;
-  transition:
-    opacity 180ms cubic-bezier(0.2, 0.72, 0.2, 1),
-    padding 180ms cubic-bezier(0.2, 0.72, 0.2, 1),
-    border-color 180ms cubic-bezier(0.2, 0.72, 0.2, 1);
+  direction: ltr;
+  transition: opacity 160ms ease, background-color 160ms ease;
 }
-
 :host([data-display-mode="night"]) .status-pill {
-  background: rgba(23, 21, 18, 0.94);
+  background: rgba(32, 30, 26, 0.86);
   color: #ede8df;
-  border-color: rgba(244, 239, 228, 0.10);
-  box-shadow:
-    0 8px 24px rgba(0, 0, 0, 0.42),
-    0 1px 2px rgba(0, 0, 0, 0.24);
+  border-color: rgba(244, 239, 228, 0.16);
+  box-shadow: 0 3px 14px rgba(0, 0, 0, 0.28);
 }
-
 .status-pill[data-corner^="top"] { top: 18px; bottom: auto; }
 .status-pill[data-corner$="left"] { left: 18px; right: auto; }
-.status-pill:focus-visible, .status-pill button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 2px;
-}
+.status-pill[data-corner="bottom-center"]:not([data-dragging]) { left: 18px; margin-inline: auto; }
+.status-pill[data-dragging] { cursor: grabbing; }
 :host([data-margin-fullscreen-hidden="true"]) .status-pill,
-.status-pill[hidden] {
-  display: none !important;
+.status-pill[hidden], .status-pill [hidden] { display: none !important; }
+.status-pill[data-scrolling]:not([data-tone="error"]):not([data-dragging]):not(:hover):not(:focus-within) {
+  opacity: 0.45;
 }
-
-.status-pill[data-quiet="true"] {
-  padding: 4px 10px;
-  opacity: 0.78;
+.status-pill[data-tone="done"] {
+  padding: 3px 10px;
+  animation: status-fade 800ms ease forwards;
 }
-
-.status-pill[data-quiet="true"]:hover {
-  opacity: 1;
-}
-
+@keyframes status-fade { 0%, 78% { opacity: 1; } 100% { opacity: 0; } }
 .status-pill[data-tone="error"] {
-  border-color: rgba(188, 76, 62, 0.42);
+  border-color: rgba(188, 76, 62, 0.48);
   opacity: 1;
+  transition: none;
 }
-
 .spinner {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
+  flex: none;
   border-radius: 50%;
-  background: #8c5a21;
-  box-shadow: 0 0 0 3px rgba(140, 90, 33, 0.16);
-  animation: status-pulse 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-  flex-shrink: 0;
+  background: #ac722e;
+  box-shadow: 0 0 0 2px rgba(185, 131, 61, 0.14);
+  animation: status-pulse 1.5s ease-in-out infinite;
 }
-
-:host([data-display-mode="night"]) .spinner {
-  background: #c99455;
-  box-shadow: 0 0 0 3px rgba(201, 148, 85, 0.2);
-}
-
-.spinner[hidden] {
-  display: none !important;
-}
-
-@keyframes status-pulse {
-  0%, 100% {
-    opacity: 0.95;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.84);
-  }
-}
-
+:host([data-display-mode="night"]) .spinner { background: #daa766; }
+@keyframes status-pulse { 50% { opacity: 0.5; transform: scale(0.82); } }
 .label {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
 }
-
-.hint {
-  color: var(--muted);
-  font-size: 11px;
-  flex-shrink: 0;
-}
-
-.hint[hidden] {
-  display: none !important;
-}
-
-.action-btn {
+.status-pill:not([data-tone="error"]) .label { font-family: ui-monospace, Consolas, monospace; }
+.status-pill button {
   all: unset;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   box-sizing: border-box;
+  min-width: 24px;
+  height: 24px;
   cursor: pointer;
   font-size: 11px;
   font-weight: 500;
-  line-height: 16px;
-  padding: 2px 8px;
   border-radius: 999px;
-  color: #8c5a21;
-  border: 1px solid rgba(28, 25, 20, 0.09);
-  background: rgba(140, 90, 33, 0.07);
-  flex-shrink: 0;
-  transition: background-color 150ms ease, border-color 150ms ease;
+  color: var(--link);
+  flex: none;
 }
-
-:host([data-display-mode="night"]) .action-btn {
-  color: #c99455;
-  border-color: rgba(244, 239, 228, 0.11);
-  background: rgba(201, 148, 85, 0.11);
+.status-pill button:hover, .status-pill button:focus-visible { background: var(--state-hover-surface); }
+.status-pill:focus-visible, .status-pill button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
-
-.action-btn:hover {
-  background: rgba(140, 90, 33, 0.14);
-  border-color: rgba(140, 90, 33, 0.28);
+.status-pill .close-btn { font-size: 16px; color: var(--muted); }
+.status-pill .action-btn { padding-inline: 6px; }
+.action-btn:not([data-action="stop"]) .stop-icon { display: none; }
+.action-copy { white-space: nowrap; }
+[data-action="stop"] .action-copy {
+  overflow: hidden;
+  max-width: 0;
+  opacity: 0;
+  transition: max-width 160ms ease, opacity 160ms ease, margin 160ms ease;
 }
-
-:host([data-display-mode="night"]) .action-btn:hover {
-  background: rgba(201, 148, 85, 0.2);
-  border-color: rgba(201, 148, 85, 0.34);
+.status-pill:hover [data-action="stop"] .action-copy,
+[data-action="stop"]:focus .action-copy {
+  margin-left: 4px;
+  max-width: 4em;
+  opacity: 1;
 }
-
-.action-btn[hidden] {
-  display: none !important;
-}
-
-.close-btn {
-  all: unset;
-  box-sizing: border-box;
-  cursor: pointer;
-  font-size: 13px;
-  line-height: 16px;
-  padding: 0 4px;
-  color: var(--muted);
-  flex-shrink: 0;
-}
-
-.close-btn:hover {
-  color: var(--ink);
-}
-
-.close-btn[hidden] {
-  display: none !important;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .status-pill,
-  .action-btn {
-    transition: none !important;
-  }
-  .spinner {
-    animation: none !important;
-  }
+  .status-pill, .spinner, .action-copy { transition: none !important; animation: none !important; }
 }
 `;
+
+// Composite the two page surfaces in sRGB before measuring relative luminance.
+function statusSurface(doc: Document, mode: MarginConfig['uiColorMode']): 'paper' | 'night' {
+  const win = doc.defaultView;
+  const rgb = [0, 0, 0];
+  let uncovered = 1;
+  for (const element of [doc.documentElement, doc.body]) {
+    if (!element || !win) continue;
+    const color = win.getComputedStyle(element).backgroundColor;
+    if (!/^rgba?\(/i.test(color)) continue;
+    const parts = color.match(/[\d.]+/g)?.map(Number);
+    if (!parts || parts.length < 3) continue;
+    const alpha = parts[3] ?? 1;
+    uncovered *= 1 - alpha;
+    for (let i = 0; i < 3; i++) rgb[i] += (parts[i] - rgb[i]) * alpha;
+  }
+  if (uncovered > 0) {
+    const dark = mode === 'night' || (mode === 'system' && win?.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    for (let i = 0; i < 3; i++) rgb[i] += (dark ? 24 : 250) * uncovered;
+  }
+  const [r, g, b] = rgb.map(value => {
+    const c = value / 255;
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 0.18 ? 'night' : 'paper';
+}
 
 export interface CachedTranslationEntry {
   trans: string;
@@ -1127,7 +1083,9 @@ export class WebpageRenderer {
   private statusPillEl: HTMLElement | null = null;
   private statusSpinnerEl: HTMLElement | null = null;
   private statusLabelEl: HTMLElement | null = null;
-  private statusHintEl: HTMLElement | null = null;
+  private statusActionCopy: HTMLElement | null = null;
+  private statusShowTimer?: ReturnType<typeof setTimeout>;
+  private stopStatusScroll?: () => void;
   private statusActionBtn: HTMLButtonElement | null = null;
   private statusCloseBtn: HTMLButtonElement | null = null;
   private statusHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1266,7 +1224,12 @@ export class WebpageRenderer {
   private bindFullscreenListener(): void {
     if (this.fullscreenCleanup) return;
     const onFsChange = () => {
-      if (isDocumentFullscreen(this.doc)) this.statusPosition?.cancel();
+      if (isDocumentFullscreen(this.doc)) {
+        this.statusPosition?.cancel();
+        this.stopStatusScroll?.();
+      } else if (this.statusPillEl?.dataset.tone === 'progress' && !this.statusPillEl.hidden) {
+        this.trackStatusScroll(this.statusPillEl);
+      }
       syncFullscreenFloatingVisibility(this.doc);
     };
     this.doc.addEventListener('fullscreenchange', onFsChange);
@@ -2117,21 +2080,25 @@ export class WebpageRenderer {
       const label = this.doc.createElement('span');
       label.className = 'label';
 
-      const hint = this.doc.createElement('span');
-      hint.className = 'hint';
-      hint.hidden = true;
+      const icon = this.doc.createElement('span');
+      icon.className = 'stop-icon';
+      icon.setAttribute('aria-hidden', 'true');
+      icon.textContent = '■';
+      const copy = this.doc.createElement('span');
+      copy.className = 'action-copy';
 
       const actionBtn = this.doc.createElement('button');
       actionBtn.type = 'button';
       actionBtn.className = 'action-btn';
+      actionBtn.append(icon, copy);
       actionBtn.addEventListener('click', (ev) => {
         if (!ev.isTrusted || this.statusActionBtn !== actionBtn || actionBtn.hidden ||
             !host.isConnected || actionBtn.getRootNode() !== shadow) return;
         ev.preventDefault();
         ev.stopPropagation();
         // The open status root is for presentation, never a source of authority.
-        const action = this.inFlightBlockSet.size + this.pendingViewportQueue.size > 0
-          ? 'stop' : this.failedBlockTasks.size && this.lastError ? 'retry-failed' : null;
+        const action = this.failedBlockTasks.size && this.lastError ? 'retry-failed'
+          : this.inFlightBlockSet.size + this.pendingViewportQueue.size > 0 ? 'stop' : null;
         if (action === 'stop') {
           this.onManualStop?.();
           this.restorePage();
@@ -2164,8 +2131,8 @@ export class WebpageRenderer {
               }
             });
             this.sessionTotalBlocks += legacyFailed.length;
-            this.refreshStatusPill();
             void this.executeBatch(legacyFailed, { priority: 0 });
+            this.refreshStatusPill();
           }
         }
       });
@@ -2182,17 +2149,18 @@ export class WebpageRenderer {
         this.hideStatusPill();
       });
 
-      pill.append(spinner, label, hint, actionBtn, closeBtn);
+      pill.append(spinner, label, actionBtn, closeBtn);
       shadow.append(style, pill);
       mountParent.appendChild(host);
 
+      this.stopStatusScroll?.();
       this.statusPosition?.destroy();
       this.statusPosition = bindStatusPosition(pill, this.getUrl());
       this.statusHost = host;
       this.statusPillEl = pill;
       this.statusSpinnerEl = spinner;
       this.statusLabelEl = label;
-      this.statusHintEl = hint;
+      this.statusActionCopy = copy;
       this.statusActionBtn = actionBtn;
       this.statusCloseBtn = closeBtn;
       syncFullscreenFloatingVisibility(this.doc);
@@ -2206,121 +2174,120 @@ export class WebpageRenderer {
     }
   }
 
-  private hideStatusPill(): void {
-    this.clearStatusHideTimer();
-    if (this.statusPillEl) {
-      this.statusPosition?.cancel();
-      this.statusPillEl.hidden = true;
-      delete this.statusPillEl.dataset.quiet;
-    }
-    if (this.statusHost) {
-      this.statusHost.hidden = true;
-    }
+  private syncStatusSurface(): void {
+    if (!this.statusHost || this.statusHost.hidden) return;
+    const mode = statusSurface(this.doc, this.config.uiColorMode);
+    if (this.statusHost.dataset.displayMode !== mode) this.statusHost.dataset.displayMode = mode;
   }
 
-  private refreshStatusPill(): void {
-    if (!this.active) {
+  private trackStatusScroll(pill: HTMLElement): void {
+    const win = this.doc.defaultView;
+    if (!win || this.stopStatusScroll || isDocumentFullscreen(this.doc)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let hovered = false;
+    const restore = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      delete pill.dataset.scrolling;
+    };
+    const enter = () => { hovered = true; restore(); };
+    const leave = () => { hovered = false; };
+    const onScroll = () => {
+      if (hovered || pill.dataset.dragging ||
+          this.statusHost?.shadowRoot?.activeElement) return;
+      if (!pill.dataset.scrolling) pill.dataset.scrolling = 'true';
+      clearTimeout(timer);
+      timer = setTimeout(restore, 220);
+    };
+    pill.addEventListener('pointerenter', enter);
+    pill.addEventListener('pointerleave', leave);
+    pill.addEventListener('focusin', restore);
+    win.addEventListener('scroll', onScroll, { passive: true, capture: true });
+    this.stopStatusScroll = () => {
+      win.removeEventListener('scroll', onScroll, true);
+      pill.removeEventListener('pointerenter', enter);
+      pill.removeEventListener('pointerleave', leave);
+      pill.removeEventListener('focusin', restore);
+      restore();
+      this.stopStatusScroll = undefined;
+    };
+  }
+
+  private hideStatusPill(): void {
+    clearTimeout(this.statusShowTimer);
+    this.statusShowTimer = undefined;
+    this.clearStatusHideTimer();
+    this.stopStatusScroll?.();
+    if (this.statusPillEl && !this.statusPillEl.hidden) {
+      this.statusPosition?.cancel();
+      this.statusPillEl.hidden = true;
+      delete this.statusPillEl.dataset.tone;
+    }
+    if (this.statusHost && !this.statusHost.hidden) this.statusHost.hidden = true;
+  }
+
+  private refreshStatusPill(delayElapsed = false): void {
+    const inFlight = this.inFlightBlockSet.size + this.pendingViewportQueue.size;
+    const error = this.failedBlockTasks.size ? this.lastError : undefined;
+    const visible = this.statusHost?.isConnected && !this.statusHost.hidden;
+    if (!this.active || (!error && !inFlight && (!visible || !this.sessionDoneBlocks))) {
       this.hideStatusPill();
       return;
     }
-
-    this.ensureStatusPillMounted();
-    if (
-      !this.statusHost ||
-      !this.statusPillEl ||
-      !this.statusSpinnerEl ||
-      !this.statusLabelEl ||
-      !this.statusHintEl ||
-      !this.statusActionBtn ||
-      !this.statusCloseBtn
-    ) {
+    // Do not mount, announce completion, or touch storage for a fast cache hit.
+    if (!visible && !error && !delayElapsed) {
+      this.statusShowTimer ??= setTimeout(() => {
+        this.statusShowTimer = undefined;
+        this.refreshStatusPill(true);
+      }, 400);
       return;
     }
+    clearTimeout(this.statusShowTimer);
+    this.statusShowTimer = undefined;
+    this.ensureStatusPillMounted();
+    const pill = this.statusPillEl;
+    const action = this.statusActionBtn;
+    const close = this.statusCloseBtn;
+    const label = this.statusLabelEl;
+    const copy = this.statusActionCopy;
+    if (!this.statusHost || !pill || !action || !close || !label || !copy || !this.statusSpinnerEl) return;
 
-    this.statusHost.setAttribute('data-display-mode', this.config.uiColorMode);
     const isEn = this.config.interfaceLang === 'en';
-    this.statusPillEl.setAttribute('aria-label', isEn
+    const tone = error ? 'error' : inFlight ? 'progress' : 'done';
+    const done = this.sessionDoneBlocks;
+    if (this.statusHost.hidden) this.statusHost.hidden = false;
+    this.syncStatusSurface();
+    const text = error
+      ? (error.length > 36 ? error.slice(0, 36) + '…' : error)
+      : inFlight ? done + '/' + Math.max(this.sessionTotalBlocks, done + inFlight) : '✓ ' + done;
+    // Batch finalizers often repeat the same update. Only announce changed text,
+    // and don't restart a completion fade or rebuild controls for every count.
+    if (label.textContent !== text) label.textContent = text;
+    if (!pill.hidden && pill.dataset.tone === tone && pill.lang === this.config.interfaceLang) return;
+    pill.lang = this.config.interfaceLang;
+    pill.hidden = false;
+    pill.dataset.tone = tone;
+    pill.setAttribute('aria-label', isEn
       ? 'Translation progress. Drag or use arrow keys to move; Escape cancels dragging.'
       : '翻译进度。拖动或按方向键移动，Esc 取消拖动。');
-    this.statusCloseBtn.setAttribute('aria-label', isEn ? 'Dismiss' : '关闭');
-    const inFlight = this.inFlightBlockSet.size + this.pendingViewportQueue.size;
-    const effectiveTheme = this.resolveEffectiveTheme();
-
-    if (inFlight > 0) {
-      this.clearStatusHideTimer();
-      const total = Math.max(
-        this.sessionTotalBlocks,
-        this.sessionDoneBlocks + inFlight,
-      );
-      this.statusPillEl.dataset.tone = 'progress';
-      delete this.statusPillEl.dataset.quiet;
-      this.statusSpinnerEl.hidden = false;
-      this.statusLabelEl.textContent = isEn
-        ? `Margin · Translating (${this.sessionDoneBlocks}/${total})`
-        : `Margin · 正在翻译 (${this.sessionDoneBlocks}/${total})`;
-      if (effectiveTheme === 'mask') {
-        this.statusHintEl.textContent = isEn ? '(Mask on)' : '(遮罩模式)';
-        this.statusHintEl.hidden = false;
-      } else {
-        this.statusHintEl.hidden = true;
-      }
-      this.statusActionBtn.dataset.action = 'stop';
-      this.statusActionBtn.textContent = isEn ? 'Stop' : '停止';
-      this.statusActionBtn.hidden = false;
-      this.statusCloseBtn.hidden = true;
-      this.statusPillEl.hidden = false;
-      this.statusHost.hidden = false;
-      return;
+    this.statusSpinnerEl.hidden = tone !== 'progress';
+    action.hidden = tone === 'done';
+    close.hidden = tone !== 'error';
+    if (tone !== 'done') this.clearStatusHideTimer();
+    if (tone !== 'progress') this.stopStatusScroll?.();
+    if (error) {
+      close.setAttribute('aria-label', isEn ? 'Dismiss' : '关闭');
+      action.dataset.action = 'retry-failed';
+      action.setAttribute('aria-label', isEn ? 'Retry failed translations' : '重试失败段落');
+      copy.textContent = isEn ? 'Retry' : '重试';
+    } else if (inFlight) {
+      this.trackStatusScroll(pill);
+      action.dataset.action = 'stop';
+      action.setAttribute('aria-label', isEn ? 'Stop translation' : '停止翻译');
+      copy.textContent = isEn ? 'Stop' : '停止';
+    } else {
+      this.statusHideTimer ??= setTimeout(() => this.hideStatusPill(), 800);
     }
-
-    if (this.failedBlockTasks.size > 0 && this.lastError) {
-      this.clearStatusHideTimer();
-      const shortErr =
-        this.lastError.length > 36
-          ? `${this.lastError.slice(0, 36)}…`
-          : this.lastError;
-      this.statusPillEl.dataset.tone = 'error';
-      delete this.statusPillEl.dataset.quiet;
-      this.statusSpinnerEl.hidden = true;
-      this.statusLabelEl.textContent = isEn
-        ? `Margin · Error: ${shortErr}`
-        : `Margin · 翻译受阻：${shortErr}`;
-      this.statusHintEl.hidden = true;
-      this.statusActionBtn.dataset.action = 'retry-failed';
-      this.statusActionBtn.textContent = isEn ? 'Retry' : '重试失败段落';
-      this.statusActionBtn.hidden = false;
-      this.statusCloseBtn.hidden = false;
-      this.statusPillEl.hidden = false;
-      this.statusHost.hidden = false;
-      return;
-    }
-
-    if (this.sessionDoneBlocks > 0) {
-      this.clearStatusHideTimer();
-      this.statusPillEl.dataset.tone = 'done';
-      this.statusPillEl.dataset.quiet = 'true';
-      this.statusSpinnerEl.hidden = true;
-      this.statusLabelEl.textContent = isEn
-        ? `✓ Translated ${this.sessionDoneBlocks}`
-        : `✓ 已译 ${this.sessionDoneBlocks} 段`;
-      this.statusHintEl.hidden = effectiveTheme !== 'mask';
-      if (effectiveTheme === 'mask') {
-        this.statusHintEl.textContent = isEn
-          ? '(Hover to reveal)'
-          : '(悬停查看遮罩)';
-      }
-      this.statusActionBtn.hidden = true;
-      this.statusCloseBtn.hidden = true;
-      this.statusPillEl.hidden = false;
-      this.statusHost.hidden = false;
-      this.statusHideTimer = setTimeout(() => {
-        this.statusHideTimer = null;
-        this.hideStatusPill();
-      }, 1400);
-      return;
-    }
-
-    this.hideStatusPill();
   }
 
   private wrapOriginalContentForTargetOnly(blockEl: HTMLElement): void {
@@ -5770,6 +5737,7 @@ export class WebpageRenderer {
   }
 
   private syncHostThemeStyles(): void {
+    this.syncStatusSurface();
     const blocksToSync = new Set<HTMLElement>();
     for (const blk of Array.from(this.translatedBlockSet)) {
       if (blk.isConnected) {
@@ -6247,9 +6215,7 @@ export class WebpageRenderer {
     const prevTargetLang = this.config.targetLang;
     this.config = nextConfig;
 
-    if (this.statusHost) {
-      this.statusHost.setAttribute('data-display-mode', nextConfig.uiColorMode);
-    }
+    if (this.statusHost && !this.statusHost.hidden) this.refreshStatusPill();
 
     if (prevAllScenesSig !== nextAllScenesSig) {
       this.cache.clear();
@@ -6352,7 +6318,7 @@ export class WebpageRenderer {
     this.statusPillEl = null;
     this.statusSpinnerEl = null;
     this.statusLabelEl = null;
-    this.statusHintEl = null;
+    this.statusActionCopy = null;
     this.statusActionBtn = null;
     this.statusCloseBtn = null;
     this.fullscreenCleanup?.();

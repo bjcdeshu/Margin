@@ -112,7 +112,7 @@ export function statusPosition(hostname: string, corner?: StatusCorner) {
   return withStorageKeyLock(POSITION_KEY, async (): Promise<StatusCorner | undefined> => {
     if (typeof hostname !== 'string' || !hostname || hostname.length > 255 || !/^[a-z0-9._:[\]-]+$/i.test(hostname)) return;
     const valid = (value: unknown): value is StatusCorner =>
-      typeof value === 'string' && /^(top|bottom)-(left|right)$/.test(value);
+      typeof value === 'string' && /^(?:(?:top|bottom)-(?:left|right)|bottom-center)$/.test(value);
     if (corner !== undefined && !valid(corner)) return;
     const raw = await rawGet<unknown>(POSITION_KEY);
     const entries: [string, StatusCorner][] = Array.isArray(raw)
