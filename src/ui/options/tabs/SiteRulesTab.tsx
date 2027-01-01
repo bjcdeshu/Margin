@@ -151,20 +151,21 @@ export function SiteRulesTab({ draft, onMutate }: SiteRulesTabProps) {
         <div class="mp-rule-frames">
           <div class="mp-code-frame">
             <div class="mp-code-frame-head">
-              <span class="mp-frame-label">
+              <label class="mp-frame-label" htmlFor="site-exclude">
                 <Icon name="x" size={12} />
                 <span>
                   {lang === 'en'
                     ? 'Exclude URL Patterns (Never Auto-Translate)'
                     : '不自动翻译的排除网址规则 (Exclude Matches / 此站不翻)'}
                 </span>
-              </span>
+              </label>
               <span class={excludeCount > 0 ? 'mp-pill mp-pill--danger' : 'mp-pill'}>
                 {rulesLabel(excludeCount)}
               </span>
             </div>
             <textarea
               class="mp-textarea mp-textarea--mono"
+              id="site-exclude"
               data-testid="site-exclude-textarea"
               placeholder="https://linux.do/*"
               value={rawExcludes}
@@ -187,20 +188,21 @@ export function SiteRulesTab({ draft, onMutate }: SiteRulesTabProps) {
 
           <div class="mp-code-frame">
             <div class="mp-code-frame-head">
-              <span class="mp-frame-label">
+              <label class="mp-frame-label" htmlFor="site-include">
                 <Icon name="check" size={12} />
                 <span>
                   {lang === 'en'
                     ? 'Include URL Patterns (Always Auto-Translate Whitelist)'
                     : '自动翻译必翻白名单规则 (Include Matches / 此站必翻)'}
                 </span>
-              </span>
+              </label>
               <span class={includeCount > 0 ? 'mp-pill mp-pill--ok' : 'mp-pill'}>
                 {rulesLabel(includeCount)}
               </span>
             </div>
             <textarea
               class="mp-textarea mp-textarea--mono"
+              id="site-include"
               data-testid="site-include-textarea"
               placeholder="https://news.ycombinator.com/*"
               value={rawIncludes}

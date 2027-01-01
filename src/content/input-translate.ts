@@ -140,6 +140,7 @@ ${SHADOW_HOST_RESET_CSS}
   border-color: rgba(244, 239, 228, 0.12);
 }
 
+.cancel-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .cancel-btn:hover {
   color: #1c1914;
   background: rgba(28, 25, 20, 0.08);
@@ -629,7 +630,7 @@ export class InputQuickTranslator {
         this.destroy();
         return;
       }
-      this.handleKeyDown(ev);
+      if (ev.isTrusted) this.handleKeyDown(ev);
     };
     const onPointerDown = () => {
       if (!isExtensionContextValid(this.hadRuntimeIdAtMount)) {
@@ -848,6 +849,9 @@ export class InputQuickTranslator {
       return false;
     }
 
+    // A background tab can retain its activeElement after losing window focus.
+    const stillFocused = () => this.doc.hasFocus() &&
+      resolveEditableTarget(deepActiveElement(this.doc)) === editable;
     const baselineRawText = readEditableText(editable);
     const rawText = explicitSourceText ?? baselineRawText;
     const sourceText = rawText.trim();
@@ -922,6 +926,7 @@ export class InputQuickTranslator {
 
       if (
         editedOrComposingDuringFlight ||
+        !stillFocused() ||
         !editable.isConnected ||
         this.activeCompositionTargets.has(editable) ||
         readEditableText(editable) !== baselineRawText
@@ -955,6 +960,10 @@ export class InputQuickTranslator {
       return true;
     } catch (err) {
       if (controller.signal.aborted || editedOrComposingDuringFlight) {
+        return false;
+      }
+      if (!stillFocused()) {
+        this.hidePill();
         return false;
       }
       const message = err instanceof Error ? err.message : 'Translation failed';
@@ -1007,6 +1016,7 @@ export class InputQuickTranslator {
     cancelBtn.className = 'cancel-btn';
     cancelBtn.textContent = 'Esc';
     cancelBtn.title = 'Cancel input translation (Esc)';
+    cancelBtn.setAttribute('aria-label', this.config.interfaceLang === 'en' ? cancelBtn.title : '取消输入翻译 (Esc)');
     // Prevent stealing focus from the user's active input!
     cancelBtn.addEventListener('pointerdown', (ev) => {
       ev.preventDefault();

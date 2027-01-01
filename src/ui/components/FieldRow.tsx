@@ -2,6 +2,7 @@ import type { ComponentChildren } from 'preact';
 
 export interface FieldRowProps {
   label: ComponentChildren;
+  htmlFor?: string;
   hint?: ComponentChildren;
   badge?: ComponentChildren;
   stacked?: boolean;
@@ -10,6 +11,7 @@ export interface FieldRowProps {
 
 export function FieldRow({
   label,
+  htmlFor,
   hint,
   badge,
   stacked = false,
@@ -19,7 +21,11 @@ export function FieldRow({
     <div class={stacked ? 'mp-field-row mp-field-row--stacked' : 'mp-field-row'}>
       <div class="mp-field-meta">
         <div class="mp-field-label-line">
-          <span class="mp-field-label">{label}</span>
+          {htmlFor ? (
+            <label class="mp-field-label" htmlFor={htmlFor}>{label}</label>
+          ) : (
+            <span class="mp-field-label">{label}</span>
+          )}
           {badge}
         </div>
         {hint ? <div class="mp-field-hint">{hint}</div> : null}

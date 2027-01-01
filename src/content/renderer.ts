@@ -10,6 +10,7 @@ import {
   streamBatchTranslation,
   type StreamBatchCallbacks,
 } from '@shared/messaging';
+import { bindStatusPosition } from './status-position';
 import { SHADOW_HOST_RESET_CSS } from '@shared/shadow-styles';
 import type {
   BatchItemOutput,
@@ -230,6 +231,10 @@ export const WEBPAGE_INJECTED_CSS = /* css */ `
   cursor: pointer;
 }
 
+.margin-trans-root[data-margin-theme="mask"]:focus-visible {
+  outline: 2px solid currentColor !important;
+  outline-offset: 3px;
+}
 .margin-trans-root[data-margin-theme="mask"]:hover,
 .margin-trans-root[data-margin-theme="mask"]:focus-within,
 .margin-trans-root[data-margin-theme="mask"][data-margin-item-unmasked="true"],
@@ -350,7 +355,12 @@ ${SHADOW_HOST_RESET_CSS}
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  max-width: min(420px, calc(100vw - 32px));
+  box-sizing: border-box;
+  max-width: min(420px, calc(100vw - 36px));
+  max-height: max(28px, calc(100vh - 36px));
+  overflow: hidden;
+  touch-action: none;
+  cursor: grab;
   padding: 6px 12px;
   background: rgba(251, 250, 246, 0.94);
   backdrop-filter: blur(10px);
@@ -381,6 +391,13 @@ ${SHADOW_HOST_RESET_CSS}
     0 1px 2px rgba(0, 0, 0, 0.24);
 }
 
+.status-pill[data-corner^="top"] { top: 18px; bottom: auto; }
+.status-pill[data-corner$="left"] { left: 18px; right: auto; }
+.status-pill:focus-visible, .status-pill button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+:host([data-margin-fullscreen-hidden="true"]) .status-pill,
 .status-pill[hidden] {
   display: none !important;
 }
@@ -1105,6 +1122,7 @@ export class WebpageRenderer {
   private lastError: string | undefined;
   private lastBatchTailContext = '';
 
+  private statusPosition?: ReturnType<typeof bindStatusPosition>;
   private statusHost: HTMLElement | null = null;
   private statusPillEl: HTMLElement | null = null;
   private statusSpinnerEl: HTMLElement | null = null;
@@ -1247,7 +1265,10 @@ export class WebpageRenderer {
 
   private bindFullscreenListener(): void {
     if (this.fullscreenCleanup) return;
-    const onFsChange = () => syncFullscreenFloatingVisibility(this.doc);
+    const onFsChange = () => {
+      if (isDocumentFullscreen(this.doc)) this.statusPosition?.cancel();
+      syncFullscreenFloatingVisibility(this.doc);
+    };
     this.doc.addEventListener('fullscreenchange', onFsChange);
     this.doc.addEventListener('webkitfullscreenchange', onFsChange);
     this.fullscreenCleanup = () => {
@@ -1258,8 +1279,8 @@ export class WebpageRenderer {
 
   private bindUserInteractionListener(): void {
     if (this.userInteractionCleanup) return;
-    const onInteract = () => {
-      this.lastUserInteractionAt = Date.now();
+    const onInteract = (ev: Event) => {
+      if (ev.isTrusted) this.lastUserInteractionAt = Date.now();
     };
     this.doc.addEventListener('pointerdown', onInteract, {
       capture: true,
@@ -1298,12 +1319,24 @@ export class WebpageRenderer {
   }
 
   private bindMaskClickToggle(container: HTMLElement): void {
+    if (container.getAttribute('data-margin-theme') !== 'mask') {
+      container.removeAttribute('tabindex');
+      container.removeAttribute('aria-keyshortcuts');
+      container.removeAttribute('data-margin-item-unmasked');
+      return;
+    }
+    container.tabIndex = 0;
+    container.setAttribute('aria-keyshortcuts', 'Enter Space');
     if (this.maskClickBoundRoots.has(container)) return;
     this.maskClickBoundRoots.add(container);
-    container.addEventListener('click', (ev) => {
-      if (container.getAttribute('data-margin-theme') !== 'mask') return;
-      const target = ev.target as Element | null;
-      if (target?.closest?.('a, button')) return;
+    container.addEventListener('keydown', ev => {
+      if (ev.target !== container || ev.repeat || container.getAttribute('data-margin-theme') !== 'mask' ||
+          (ev.key !== 'Enter' && ev.key !== ' ')) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      toggle();
+    });
+    const toggle = () => {
       const currentlyUnmasked =
         container.getAttribute('data-margin-item-unmasked') === 'true';
       if (currentlyUnmasked) {
@@ -1311,6 +1344,11 @@ export class WebpageRenderer {
       } else {
         container.setAttribute('data-margin-item-unmasked', 'true');
       }
+    };
+    container.addEventListener('click', (ev) => {
+      if (container.getAttribute('data-margin-theme') !== 'mask') return;
+      const target = ev.target as Element | null;
+      if (!target?.closest?.('a, button')) toggle();
     });
   }
 
@@ -2067,6 +2105,7 @@ export class WebpageRenderer {
       const pill = this.doc.createElement('div');
       pill.className = 'status-pill margin-status-pill';
       pill.setAttribute('data-testid', 'margin-status-pill');
+      pill.tabIndex = 0;
       pill.setAttribute('role', 'status');
       pill.setAttribute('aria-live', 'polite');
       pill.hidden = true;
@@ -2086,9 +2125,13 @@ export class WebpageRenderer {
       actionBtn.type = 'button';
       actionBtn.className = 'action-btn';
       actionBtn.addEventListener('click', (ev) => {
+        if (!ev.isTrusted || this.statusActionBtn !== actionBtn || actionBtn.hidden ||
+            !host.isConnected || actionBtn.getRootNode() !== shadow) return;
         ev.preventDefault();
         ev.stopPropagation();
-        const action = actionBtn.dataset.action;
+        // The open status root is for presentation, never a source of authority.
+        const action = this.inFlightBlockSet.size + this.pendingViewportQueue.size > 0
+          ? 'stop' : this.failedBlockTasks.size && this.lastError ? 'retry-failed' : null;
         if (action === 'stop') {
           this.onManualStop?.();
           this.restorePage();
@@ -2133,6 +2176,7 @@ export class WebpageRenderer {
       closeBtn.textContent = '×';
       closeBtn.setAttribute('aria-label', 'Dismiss');
       closeBtn.addEventListener('click', (ev) => {
+        if (!ev.isTrusted || this.statusCloseBtn !== closeBtn || closeBtn.getRootNode() !== shadow) return;
         ev.preventDefault();
         ev.stopPropagation();
         this.hideStatusPill();
@@ -2142,6 +2186,8 @@ export class WebpageRenderer {
       shadow.append(style, pill);
       mountParent.appendChild(host);
 
+      this.statusPosition?.destroy();
+      this.statusPosition = bindStatusPosition(pill, this.getUrl());
       this.statusHost = host;
       this.statusPillEl = pill;
       this.statusSpinnerEl = spinner;
@@ -2163,6 +2209,7 @@ export class WebpageRenderer {
   private hideStatusPill(): void {
     this.clearStatusHideTimer();
     if (this.statusPillEl) {
+      this.statusPosition?.cancel();
       this.statusPillEl.hidden = true;
       delete this.statusPillEl.dataset.quiet;
     }
@@ -2192,6 +2239,10 @@ export class WebpageRenderer {
 
     this.statusHost.setAttribute('data-display-mode', this.config.uiColorMode);
     const isEn = this.config.interfaceLang === 'en';
+    this.statusPillEl.setAttribute('aria-label', isEn
+      ? 'Translation progress. Drag or use arrow keys to move; Escape cancels dragging.'
+      : '翻译进度。拖动或按方向键移动，Esc 取消拖动。');
+    this.statusCloseBtn.setAttribute('aria-label', isEn ? 'Dismiss' : '关闭');
     const inFlight = this.inFlightBlockSet.size + this.pendingViewportQueue.size;
     const effectiveTheme = this.resolveEffectiveTheme();
 
@@ -3292,7 +3343,7 @@ export class WebpageRenderer {
           const ch = root.children[i];
           if (
             ch instanceof HTMLButtonElement &&
-            ch.classList.contains('margin-inline-retry')
+            ch.classList.contains('margin-inline-retry') && this.ownedInjectedNodes.has(ch)
           ) {
             retryBtn = ch;
             break;
@@ -3309,6 +3360,7 @@ export class WebpageRenderer {
             : 'Retry failed paragraphs';
           retryBtn.textContent = '↻';
           retryBtn.addEventListener('click', (ev) => {
+            if (!ev.isTrusted || !retryBtn?.isConnected || !root?.contains(retryBtn)) return;
             ev.preventDefault();
             ev.stopPropagation();
             this.retryFailedPlan(plan);
@@ -3760,6 +3812,7 @@ export class WebpageRenderer {
         btn.textContent = '↻';
         applyEffectiveHostTextStyle(btn, effectiveStyle);
         btn.addEventListener('click', (ev) => {
+          if (!ev.isTrusted || !btn.isConnected || !task.block.contains(btn)) return;
           ev.preventDefault();
           ev.stopPropagation();
           retryBatch();
@@ -6239,6 +6292,7 @@ export class WebpageRenderer {
         }
 
         span.setAttribute('data-margin-theme', effectiveTheme);
+        this.bindMaskClickToggle(span);
 
         if (prevTargetLang !== nextConfig.targetLang) {
           this.applyTargetLocaleTypography(span, parentBlock);
@@ -6291,6 +6345,8 @@ export class WebpageRenderer {
     this.cleanupThemeObserver();
     this.restorePage({ onlyOwnedNodes: contextInvalidated });
     this.clearStatusHideTimer();
+    this.statusPosition?.destroy();
+    this.statusPosition = undefined;
     this.statusHost?.remove();
     this.statusHost = null;
     this.statusPillEl = null;

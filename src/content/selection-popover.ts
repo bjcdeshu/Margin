@@ -254,6 +254,10 @@ ${SHADOW_HOST_RESET_CSS}
   border-color: rgba(201, 148, 85, 0.30);
 }
 
+.trigger-icon:focus-visible,
+.trigger-dot:focus-visible,
+.glossary-pill-btn:focus-visible,
+.glossary-save-btn:focus-visible,
 .icon-btn:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
@@ -449,13 +453,9 @@ ${SHADOW_HOST_RESET_CSS}
 }
 
 .glossary-target-input:focus {
-  border-color: #8c5a21;
-  outline: 1px solid rgba(140, 90, 33, 0.25);
-}
-
-:host([data-display-mode="night"]) .glossary-target-input:focus {
-  border-color: #c99455;
-  outline-color: rgba(201, 148, 85, 0.28);
+  border-color: var(--focus-ring);
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .glossary-save-btn {
@@ -667,7 +667,7 @@ export class SelectionPopover {
         this.destroy();
         return;
       }
-      if (this.isEventFromSelf(ev)) return;
+      if (!ev.isTrusted || this.isEventFromSelf(ev)) return;
 
       this.pointerDownInsideAnchor = isNodeInsideAnchor(ev.target as Node | null);
 
@@ -682,7 +682,7 @@ export class SelectionPopover {
         this.destroy();
         return;
       }
-      if (this.isEventFromSelf(ev)) return;
+      if (!ev.isTrusted || this.dragging || this.isEventFromSelf(ev)) return;
       this.evaluateBrowserSelection(ev);
     };
 
@@ -691,7 +691,7 @@ export class SelectionPopover {
         this.destroy();
         return;
       }
-      if (this.isEventFromSelf(ev)) return;
+      if (!ev.isTrusted || this.isEventFromSelf(ev)) return;
       // Suppress synthetic navigation click when user dragged to select text inside an <a href>
       if (
         this.suppressAnchorClickUntil > 0 &&
@@ -709,6 +709,8 @@ export class SelectionPopover {
         this.destroy();
         return;
       }
+      if (!ev.isTrusted || ev.isComposing) return;
+      if (this.glossaryEditorOpen && this.shadow?.activeElement === this.glossaryTargetInput) return;
       if (ev.key === 'Escape' && this.uiState !== 'closed' && !this.pinned) {
         this.close();
       }
@@ -845,7 +847,11 @@ export class SelectionPopover {
   }
 
   private ensureDomMounted(): void {
-    if (this.hostEl && this.hostEl.isConnected) return;
+    if (this.hostEl?.isConnected && this.hostEl.ownerDocument === this.doc) return;
+    if (this.hostEl) {
+      this.close();
+      this.hostEl.remove();
+    }
 
     const parent = this.doc.body || this.doc.documentElement;
     if (!parent) return;
@@ -857,7 +863,14 @@ export class SelectionPopover {
     host.hidden = true;
     host.style.display = 'none';
 
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
+    // A page can detach and later reinsert a previous host. Its listeners must
+    // never act on the selection or editor owned by the replacement.
+    const accepts = (ev: Event, state: 'trigger' | 'card' = 'card') =>
+      ev.isTrusted && this.shadow === shadow && host.isConnected &&
+      host.ownerDocument === this.doc && !host.hidden && this.uiState === state &&
+      ev.currentTarget instanceof Node && ev.currentTarget.getRootNode() === shadow &&
+      isExtensionContextValid(this.hadRuntimeIdAtMount);
     const style = this.doc.createElement('style');
     style.textContent = SELECTION_POPOVER_CSS;
 
@@ -885,9 +898,11 @@ export class SelectionPopover {
     triggerDot.appendChild(dotCore);
 
     const onTriggerActivate = (ev: MouseEvent) => {
+      if (!accepts(ev, 'trigger') || !this.isFeatureEnabled()) return;
+      const btn = ev.currentTarget as HTMLElement;
+      if (btn.style.display === 'none') return;
       ev.preventDefault();
       ev.stopPropagation();
-      const btn = ev.currentTarget as HTMLElement;
       const rect = btn.getBoundingClientRect();
       void this.openCardAndTranslate(
         {
@@ -945,6 +960,7 @@ export class SelectionPopover {
     glossaryBtn.title = '存入自定义术语库';
     glossaryBtn.textContent = '+ 存术语';
     glossaryBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev)) return;
       ev.preventDefault();
       ev.stopPropagation();
       this.toggleGlossaryEditor();
@@ -958,6 +974,7 @@ export class SelectionPopover {
     pinBtn.title = 'Pin card open';
     pinBtn.textContent = 'Pin';
     pinBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev)) return;
       ev.preventDefault();
       ev.stopPropagation();
       this.togglePin();
@@ -970,6 +987,7 @@ export class SelectionPopover {
     copyBtn.title = 'Copy translation';
     copyBtn.textContent = 'Copy';
     copyBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev)) return;
       ev.preventDefault();
       ev.stopPropagation();
       void this.copyTranslation();
@@ -980,8 +998,10 @@ export class SelectionPopover {
     closeBtn.className = 'icon-btn';
     closeBtn.setAttribute('data-action', 'close');
     closeBtn.title = 'Close';
+    closeBtn.setAttribute('aria-label', 'Close');
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev)) return;
       ev.preventDefault();
       ev.stopPropagation();
       this.pinned = false;
@@ -993,6 +1013,7 @@ export class SelectionPopover {
 
     // Header drag support — releases cleanly on window `pointerup` AND `pointercancel`
     header.addEventListener('pointerdown', (ev: PointerEvent) => {
+      if (!accepts(ev)) return;
       const target = ev.target as Element | null;
       if (target?.closest?.('button')) return;
       ev.preventDefault();
@@ -1030,6 +1051,7 @@ export class SelectionPopover {
     keepOrigBtn.setAttribute('aria-pressed', 'false');
     keepOrigBtn.textContent = '保留原文';
     keepOrigBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev) || !this.glossaryEditorOpen) return;
       ev.preventDefault();
       ev.stopPropagation();
       if (this.glossaryTargetInput) {
@@ -1049,12 +1071,15 @@ export class SelectionPopover {
     targetInput.className = 'glossary-target-input';
     targetInput.setAttribute('data-part', 'glossary-target-input');
     targetInput.placeholder = '留空即保留原文不翻译';
+    targetInput.setAttribute('aria-label', '术语译文，留空保留原文');
     this.applyTargetLocaleTypography(targetInput);
-    targetInput.addEventListener('input', () => {
+    targetInput.addEventListener('input', (ev) => {
+      if (!accepts(ev) || !this.glossaryEditorOpen) return;
       this.glossaryTargetTouched = true;
       this.syncKeepOriginalPillState();
     });
     targetInput.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (!accepts(ev) || !this.glossaryEditorOpen || ev.isComposing) return;
       ev.stopPropagation();
       if (ev.key === 'Enter') {
         ev.preventDefault();
@@ -1062,6 +1087,7 @@ export class SelectionPopover {
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
         this.setGlossaryEditorOpen(false);
+        glossaryBtn.focus();
       }
     });
 
@@ -1071,6 +1097,7 @@ export class SelectionPopover {
     saveBtn.setAttribute('data-action', 'glossary-save');
     saveBtn.textContent = '保存';
     saveBtn.addEventListener('click', (ev) => {
+      if (!accepts(ev) || !this.glossaryEditorOpen) return;
       ev.preventDefault();
       ev.stopPropagation();
       void this.saveGlossaryEntry();
@@ -1080,6 +1107,7 @@ export class SelectionPopover {
 
     const glossaryStatus = this.doc.createElement('div');
     glossaryStatus.className = 'glossary-status';
+    glossaryStatus.setAttribute('role', 'status');
     glossaryStatus.setAttribute('data-part', 'glossary-status');
     glossaryStatus.hidden = true;
 
@@ -1120,13 +1148,14 @@ export class SelectionPopover {
     const initialTop = this.cardTop;
 
     const onMove = (ev: PointerEvent) => {
-      if (!this.dragging) return;
+      if (!ev.isTrusted || !this.dragging) return;
       const dx = ev.clientX - startClientX;
       const dy = ev.clientY - startClientY;
       this.setCardPosition(initialLeft + dx, initialTop + dy);
     };
 
-    const endDrag = () => {
+    const endDrag = (ev?: PointerEvent) => {
+      if (ev && !ev.isTrusted) return;
       this.dragging = false;
       this.cardEl?.setAttribute('data-dragging', 'false');
       win.removeEventListener('pointermove', onMove);
@@ -1540,6 +1569,9 @@ export class SelectionPopover {
   }
 
   async saveGlossaryEntry(): Promise<boolean> {
+    if (this.uiState !== 'card' || !this.glossaryEditorOpen || !this.isFeatureEnabled()) {
+      return false;
+    }
     if (!isExtensionContextValid(this.hadRuntimeIdAtMount)) {
       this.destroy();
       return false;

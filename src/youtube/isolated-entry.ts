@@ -63,6 +63,8 @@ import {
   DEFAULT_YOUTUBE_NATIVE_CAPTION_THEME,
   extractYoutubeVideoId,
   extractPrimaryYoutubeLang,
+  hasDetachedYoutubePlayback,
+  isYoutubePlaybackPath,
   isProvisionalYoutubeTrack,
   isStaleYoutubeTranscript,
   normalizeActiveCueState,
@@ -394,7 +396,7 @@ export function createSubtitleIsolatedController(
 
   function canDispatchYoutube(): boolean {
     return !destroyed && !drainingCaptures && configLoaded &&
-      isSubtitlesEnabledForSite() && official?.phase !== 'waiting';
+      isSubtitlesEnabledForSite() && official?.phase !== 'waiting' && hasYoutubePlayback();
   }
 
   function updateYoutubeDispatchGate(): void {
@@ -1100,6 +1102,35 @@ export function createSubtitleIsolatedController(
     }
   }
 
+  // Cue times matter to the bridge, but do not affect the in-player DOM.
+  function samePresentation(a: MarginActiveCueState, b: MarginActiveCueState): boolean {
+    return a === b || (
+      a.original === b.original && a.translated === b.translated &&
+      a.mode === b.mode && a.sourceLang === b.sourceLang &&
+      a.reversed === b.reversed && a.targetLang === b.targetLang &&
+      a.fontSizePercent === b.fontSizePercent && a.sourceScalePercent === b.sourceScalePercent &&
+      a.translationScalePercent === b.translationScalePercent && a.stylePreset === b.stylePreset &&
+      a.bgOpacityPercent === b.bgOpacityPercent && a.translationTint === b.translationTint &&
+      a.position === b.position && areYoutubeNativeThemesEqual(a.nativeTheme, b.nativeTheme)
+    );
+  }
+
+  function youtubeOverlayCurrent(cue: MarginActiveCueState): boolean {
+    const host = ownedOverlayHost;
+    if (!host?.isConnected || host !== doc.getElementById(SUBTITLE_OVERLAY_HOST_ID) ||
+        host.getAttribute(OVERLAY_OWNER_ATTR) !== instanceId ||
+        host.parentElement !== findOverlayMountContainer() ||
+        (observedPlayerContainer && observedPlayerContainer !== host.parentElement) ||
+        (observedClassContainer && observedClassContainer !== host.parentElement) ||
+        host.hasAttribute('data-fullscreen') !== Boolean(doc.fullscreenElement) ||
+        !samePresentation(cue, renderedCueState)) return false;
+    const wrapper = host.shadowRoot?.getElementById('margin-sub-wrap');
+    if (!wrapper) return false;
+    const { originalLine, translatedLine } = resolveRenderedCueLines(cue);
+    const visible = Boolean(originalLine || translatedLine);
+    return wrapper.hidden === !visible && Boolean(doc.getElementById(NATIVE_YT_HIDE_STYLE_ID)) === visible;
+  }
+
   function applyOverlayDom(cue: MarginActiveCueState): void {
     if (
       !isSubtitlesEnabledForSite() ||
@@ -1111,6 +1142,8 @@ export function createSubtitleIsolatedController(
       return;
     }
 
+    // Resize and control visibility observers update geometry independently of the playhead.
+    if (isYoutube && youtubeOverlayCurrent(cue)) return;
     const shadow = ensureOverlayShadowRoot(cue);
     const wrapper = shadow?.getElementById('margin-sub-wrap');
     const origEl = shadow?.getElementById('margin-sub-original');
@@ -1204,37 +1237,17 @@ export function createSubtitleIsolatedController(
   }
 
   function commitActiveCue(nextRaw: Partial<MarginActiveCueState>): void {
-    const normalized = normalizeActiveCueState({
+    const next = normalizeActiveCueState({
       ...buildConfiguredCueDefaults(),
       ...nextRaw,
     });
 
-    const changed =
-      normalized.original !== activeCueState.original ||
-      normalized.translated !== activeCueState.translated ||
-      normalized.startMs !== activeCueState.startMs ||
-      normalized.endMs !== activeCueState.endMs ||
-      normalized.mode !== activeCueState.mode ||
-      normalized.sourceLang !== activeCueState.sourceLang ||
-      normalized.reversed !== activeCueState.reversed ||
-      normalized.targetLang !== activeCueState.targetLang ||
-      normalized.fontSizePercent !== activeCueState.fontSizePercent ||
-      normalized.sourceScalePercent !== activeCueState.sourceScalePercent ||
-      normalized.translationScalePercent !== activeCueState.translationScalePercent ||
-      normalized.stylePreset !== activeCueState.stylePreset ||
-      normalized.bgOpacityPercent !== activeCueState.bgOpacityPercent ||
-      normalized.translationTint !== activeCueState.translationTint ||
-      !areYoutubeNativeThemesEqual(
-        normalized.nativeTheme,
-        activeCueState.nativeTheme,
-      ) ||
-      normalized.position !== activeCueState.position;
-
-    activeCueState = normalized;
-
-    if (changed) {
-      broadcastActiveCue(normalized);
+    if (next.startMs !== activeCueState.startMs || next.endMs !== activeCueState.endMs ||
+        !samePresentation(next, activeCueState)) {
+      activeCueState = next;
+      broadcastActiveCue(next);
     }
+    const normalized = activeCueState;
 
     const lines = resolveRenderedCueLines(normalized);
     const hasContent = Boolean(lines.originalLine || lines.translatedLine);
@@ -1310,7 +1323,14 @@ export function createSubtitleIsolatedController(
     });
   }
 
+  function hasYoutubePlayback(): boolean {
+    return isYoutubePlaybackPath(win.location.pathname) || hasDetachedYoutubePlayback(win, doc);
+  }
+
   function resolveActiveYoutubePageVideoId(): string {
+    if (!isYoutubePlaybackPath(win.location.pathname)) {
+      return hasDetachedYoutubePlayback(win, doc) ? currentVideoKey : '';
+    }
     return (
       extractYoutubeVideoId(win.location?.href ?? '') ||
       doc.querySelector('ytd-watch-flexy')?.getAttribute('video-id') ||
@@ -1593,8 +1613,29 @@ export function createSubtitleIsolatedController(
     updateYoutubeDispatchGate();
   }
 
+  function hasYoutubeSession(): boolean {
+    return Boolean(currentVideoKey || pendingTlangCaptures || stashedCapturesByVideoId.size || ownedOverlayHost);
+  }
+
+  function clearInactiveYoutubePlayback(): void {
+    if (!hasYoutubeSession()) return;
+    scheduler.setDispatchGate(false);
+    cancelClearTimer();
+    pendingTlangCaptures = null;
+    stashedCapturesByVideoId.clear();
+    currentPlayheadMs = 0;
+    resetYoutubeSource('');
+    removeOverlayHost();
+    activeCueState = renderedCueState = normalizeActiveCueState(buildConfiguredCueDefaults());
+    broadcastActiveCue(activeCueState);
+  }
+
   function syncYoutubePageVideoTransition(requestMissingFromMain = false): void {
     if (destroyed || !isYoutube) return;
+    if (!hasYoutubePlayback()) {
+      clearInactiveYoutubePlayback();
+      return;
+    }
     const activePageVideoId = resolveActiveYoutubePageVideoId();
     if (!activePageVideoId) return;
     if (
@@ -1664,6 +1705,10 @@ export function createSubtitleIsolatedController(
 
     // Toggle notifications carry no authority, even with the current nonce.
     // The isolated click handler and extension settings own the dispatch gate.
+    if (!hasYoutubePlayback()) {
+      clearInactiveYoutubePlayback();
+      return;
+    }
     if (msg.type === 'playhead-tick') {
       if (typeof msg.currentTimeMs !== 'number') return;
       const activePageVideoId = resolveActiveYoutubePageVideoId();
@@ -2647,7 +2692,16 @@ export function createSubtitleIsolatedController(
       destroy({ contextInvalidated: true });
       return;
     }
-    if (isYoutube) {
+    if (isYoutube && !isYoutubePlaybackPath(win.location.pathname)) {
+      // The mini-player/PiP can close without a second SPA navigation event.
+      if (!hasYoutubeSession()) return;
+      if (!hasDetachedYoutubePlayback(win, doc)) {
+        clearInactiveYoutubePlayback();
+        return;
+      }
+      // In Document PiP only MAIN's bound source can distinguish playback from previews.
+      if (win.documentPictureInPicture?.window) return;
+    } else if (isYoutube && stashedCapturesByVideoId.size) {
       const activePageVideoId = resolveActiveYoutubePageVideoId();
       if (activePageVideoId && stashedCapturesByVideoId.has(activePageVideoId)) {
         syncYoutubePageVideoTransition(false);

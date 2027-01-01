@@ -98,7 +98,7 @@ export function OptionsApp({ initialTab }: OptionsAppProps = {}) {
 
   const [saveState, setSaveState] = useState(() => trackerRef.current.getState());
 
-  useUiColorMode(draft.uiColorMode);
+  useUiColorMode(draft.uiColorMode, draft.interfaceLang);
 
   useEffect(() => {
     const tracker = trackerRef.current;
@@ -302,25 +302,26 @@ export function OptionsApp({ initialTab }: OptionsAppProps = {}) {
         </button>
       ) : null}
 
-      <div class="mp-savebar" aria-live="polite">
-        {saveState.status === 'saving' ? (
-          <EditorialBadge tone="accent" pulse dataTestId="options-save-status">
-            {lang === 'en' ? 'Saving…' : '正在保存…'}
-          </EditorialBadge>
-        ) : saveState.status === 'error' ? (
-          <EditorialBadge tone="danger" dataTestId="options-save-status">
-            {lang === 'en' ? 'Save Failed' : `保存失败: ${saveState.errorMessage ?? ''}`}
-          </EditorialBadge>
-        ) : isDirty ? (
-          <EditorialBadge tone="accent" dataTestId="options-unsaved-pill">
-            {lang === 'en' ? 'Unsaved edits' : '有未保存更改'}
-          </EditorialBadge>
-        ) : saveState.status === 'saved' ? (
-          <EditorialBadge tone="ok" dataTestId="options-save-status">
-            {lang === 'en' ? 'Saved' : '已保存'}
-          </EditorialBadge>
-        ) : null}
-
+      <div class="mp-savebar">
+        <span role="status" aria-live={saveState.status === 'error' ? 'assertive' : 'polite'} aria-atomic="true" class="mp-save-feedback">
+          {saveState.status === 'saving' ? (
+            <EditorialBadge tone="accent" pulse dataTestId="options-save-status">
+              {lang === 'en' ? 'Saving…' : '正在保存…'}
+            </EditorialBadge>
+          ) : saveState.status === 'error' ? (
+            <EditorialBadge tone="danger" dataTestId="options-save-status">
+              {lang === 'en' ? 'Save Failed' : `保存失败: ${saveState.errorMessage ?? ''}`}
+            </EditorialBadge>
+          ) : isDirty ? (
+            <EditorialBadge tone="accent" dataTestId="options-unsaved-pill">
+              {lang === 'en' ? 'Unsaved edits' : '有未保存更改'}
+            </EditorialBadge>
+          ) : saveState.status === 'saved' ? (
+            <EditorialBadge tone="ok" dataTestId="options-save-status">
+              {lang === 'en' ? 'Saved' : '已保存'}
+            </EditorialBadge>
+          ) : null}
+        </span>
         {isDirty && persistedBaseline ? (
           <button
             type="button"
@@ -382,6 +383,7 @@ export function OptionsApp({ initialTab }: OptionsAppProps = {}) {
         }
         headerActions={headerActions}
         navItems={navItems}
+        navAriaLabel={lang === 'en' ? 'Settings Navigation' : '设置导航'}
         activeNav={activeTab}
         navFooter={navFooter}
         masthead={masthead}

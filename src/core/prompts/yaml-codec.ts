@@ -5,7 +5,7 @@ import type {
   BatchItemOutput,
   TranslationScene,
 } from '@shared/types';
-import { parse as parseYaml } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
 import {
   cleanPartialStreamingTrans,
   expandAssistantPrompts,
@@ -133,6 +133,15 @@ function unquoteScalarIfWrapped(raw: string): string {
   return trimmed;
 }
 
+function parseDecimalId(raw: string): number | undefined {
+  if (!/^\d+$/.test(raw)) return undefined;
+  const id = Number(raw);
+  return Number.isSafeInteger(id) && id > 0 ? id : undefined;
+}
+
+// YAML permits an indent digit before or after the chomping indicator.
+const BLOCK_INDICATOR = /^([|>])(?:[1-9]([-+]?)|([-+]?)[1-9]?)(?:[ \t]+#.*)?$/;
+
 function isYamlScalarBoundaryLine(
   line: string,
   itemIndent: number,
@@ -224,7 +233,7 @@ export function parseYamlItemsStateMachine(
     );
     if (listMatch && knownSchemaKeys.has(listMatch[2])) {
       const itemIndent = listMatch[1].length;
-      const propIndent = itemIndent + 2;
+      const propIndent = line.indexOf(listMatch[2], itemIndent + 1);
       const key = listMatch[2];
       const rest = listMatch[3];
       const record = {
@@ -289,16 +298,22 @@ export function parseYamlItemsStateMachine(
       }
     }
 
+    // Even outside a recognized list (e.g. a root map missing its dash),
+    // a block scalar owns every deeper line. Never scan its prose as rows.
+    const colon = line.indexOf(':');
+    if (colon > 0 && BLOCK_INDICATOR.test(line.slice(colon + 1).trim())) {
+      const hostIndent = /^[ \t]*(?:-[ \t]+)?/.exec(line)![0].length;
+      i++;
+      while (i < lines.length && (!lines[i].trim() || lines[i].search(/\S/) > hostIndent)) i++;
+      continue;
+    }
     i++;
   }
 
   const parsed: RawParsedYamlItem[] = [];
   for (const rec of rawRecords) {
-    const idVal = Number.parseInt(
-      unquoteScalarIfWrapped(rec.fields.id ?? ''),
-      10,
-    );
-    if (!Number.isFinite(idVal)) continue;
+    const idVal = parseDecimalId(rec.fields.id ?? '');
+    if (idVal === undefined) continue;
 
     let transVal: string | undefined;
     for (const candidate of transFieldCandidates) {
@@ -333,10 +348,10 @@ function readFieldValue(
   const trimmedRest = restAfterColon.trim();
 
   // Block scalar (`|`, `|-`, `|+`, `>`, `>-`, `>+`)
-  const blockIndicator = /^([|>])([-+]?)\d*$/.exec(trimmedRest);
+  const blockIndicator = BLOCK_INDICATOR.exec(trimmedRest);
   if (blockIndicator) {
     const style = blockIndicator[1];
-    const chomp = blockIndicator[2];
+    const chomp = blockIndicator[2] ?? blockIndicator[3];
     const blockLines: string[] = [];
     let idx = startLineIndex + 1;
     let contentIndent: number | null = null;
@@ -442,33 +457,49 @@ function readFieldValue(
   return { value: unquoteScalarIfWrapped(acc), nextIndex: idx };
 }
 
+// A hashtag in an unquoted translation is text. Restore just the inline
+// comment span, leaving quoted values, block scalars and other fields alone.
+function translationScalar(node: unknown, text: string): string | undefined {
+  if (!isScalar(node)) return undefined;
+  if (node.type === 'PLAIN' && node.range && node.comment != null) {
+    const [, end, next] = node.range;
+    const suffix = text.slice(end, next).trimEnd();
+    if (/^[ \t]*#/.test(suffix)) return ((node.source ?? '') + suffix).trim();
+  }
+  return node.value == null ? undefined : String(node.value);
+}
+
 function tryPrimaryYamlLibraryParse(
   yamlText: string,
   transFieldCandidates: readonly string[],
 ): RawParsedYamlItem[] | null {
   try {
-    const doc: unknown = parseYaml(yamlText, {
+    const parsed = parseDocument(yamlText, {
       strict: true,
       uniqueKeys: false,
+      prettyErrors: false,
     });
+    if (parsed.errors.length || !isSeq(parsed.contents)) return null;
+    const doc: unknown = parsed.toJS();
     if (!Array.isArray(doc)) return null;
 
+    const hasHash = yamlText.includes('#');
     const results: RawParsedYamlItem[] = [];
-    for (const rawEntry of doc) {
+    for (const [index, rawEntry] of doc.entries()) {
       if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
         return null;
       }
       const obj = rawEntry as Record<string, unknown>;
-      const rawId = obj.id;
-      const id =
-        typeof rawId === 'number'
-          ? rawId
-          : Number.parseInt(String(rawId ?? '').trim(), 10);
-      if (!Number.isFinite(id)) continue;
+      const entry = parsed.contents.items[index];
+      // Validate the original scalar spelling before YAML normalizes 1.0 or 1e0 to 1.
+      const id = isMap(entry) ? readWireId(entry.get('id', true)) : undefined;
+      if (id === undefined) continue;
 
       let transValue: string | undefined;
       for (const candidate of transFieldCandidates) {
-        const val = obj[candidate];
+        const val = hasHash && isMap(entry)
+          ? translationScalar(entry.get(candidate, true), yamlText) ?? obj[candidate]
+          : obj[candidate];
         if (val !== undefined && val !== null) {
           // If an unescaped colon caused `yaml` to parse `trans` as a nested object, reject library parse!
           if (typeof val === 'object') {
@@ -552,35 +583,147 @@ function resolveTransFieldCandidates(
       ? env.imt_sub_source_field || env.imt_source_field || 'src'
       : env.imt_source_field || 'src';
 
+  const sourceFields = Array.from(new Set([primarySource, 'src', 'source']));
   const transFields = Array.from(
     new Set([primaryTrans, 'trans', 'translation', 'target']),
-  );
-  const sourceFields = Array.from(new Set([primarySource, 'src', 'source']));
+  ).filter((key) => !sourceFields.includes(key) && !['id', 'thinking', 'thought'].includes(key));
   return { transFields, sourceFields };
 }
 
+// Repair only record boundaries at column zero. Never promote indented
+// source/block-scalar content to an independent record.
+function repairYamlRows(body: string, fields: readonly string[]): string {
+  if (!/^(?:-[ \t]+)?id[ \t]*:/.test(body)) return body;
+  let shiftChildren = false;
+  return body.split('\n').map((line) => {
+    if (/^[ \t]/.test(line)) return shiftChildren ? `  ${line}` : line;
+    if (!line.trim() || line.startsWith('#')) return line;
+    const field = /^([^:\s]+)[ \t]*:/.exec(line)?.[1];
+    shiftChildren = !!field && fields.includes(field);
+    if (field === 'id') return `- ${line}`;
+    return shiftChildren ? `  ${line}` : line;
+  }).join('\n');
+}
+
+function readWireId(node: unknown): number | undefined {
+  if (!isScalar(node)) return undefined;
+  return parseDecimalId(node.source ?? String(node.value));
+}
+
+// Only called after BOTH normal decoders miss the batch. Keep the syntax
+// tree here: converting a map to JS first would collapse duplicate keys.
+function inspectYamlRecovery(
+  body: string,
+  items: readonly BatchItemInput[],
+  transFields: readonly string[],
+  sourceFields: readonly string[],
+) {
+  const stats = { rootShape: 'empty', candidates: 0, fieldHits: 0, idHits: 0 };
+  const outputs: BatchItemOutput[] = [];
+  const result = { outputs, stats };
+  if (!body || !items.length) return result;
+
+  const text = repairYamlRows(body, [...transFields, ...sourceFields, 'thinking', 'thought']);
+  try {
+    const doc = parseDocument(text, { prettyErrors: false });
+    const root = doc.contents;
+    stats.rootShape = isMap(root) || /^id[ \t]*:/.test(body)
+      ? 'map' : isSeq(root) ? 'sequence' : 'scalar';
+    const rows: { key?: unknown; value: unknown }[] = [];
+    if (isMap(root)) {
+      if (root.items.some(({ key }) => readWireId(key) !== undefined)) {
+        for (const pair of root.items) rows.push(pair);
+      } else {
+        rows.push({ value: root });
+      }
+    } else if (isSeq(root)) {
+      for (const value of root.items) rows.push({ value });
+    }
+    stats.candidates = rows.length;
+    const matched = new Map<number, BatchItemOutput>();
+    let valid = !doc.errors.length && !doc.warnings.length &&
+      new Set(items.map((it) => it.id)).size === items.length;
+    for (const { key, value } of rows) {
+      const record = isMap(value) ? value : undefined;
+      const fields = record?.items.filter(({ key }) =>
+        isScalar(key) && typeof key.value === 'string' && transFields.includes(key.value),
+      );
+      // Numeric keys identify slots, not whether a scalar is source or translation.
+      const trans = translationScalar(fields?.[0]?.value, text);
+      if (trans?.trim()) stats.fieldHits++;
+
+      const id = readWireId(key ?? record?.get('id', true));
+      let slot = -1;
+      if (id !== undefined) {
+        slot = id >= 1 && id <= items.length ? id - 1 : items.findIndex((it) => it.id === id);
+        if (slot >= 0) stats.idHits++;
+      } else if (
+        items.length === 1 && rows.length === 1 && isMap(root) &&
+        !key && !record?.has('id')
+      ) {
+        slot = 0;
+      }
+      if (
+        slot < 0 || matched.has(slot) || !trans?.trim() ||
+        fields?.length !== 1 ||
+        (key && record?.has('id') && readWireId(record.get('id', true)) !== id)
+      ) {
+        valid = false;
+        continue;
+      }
+      matched.set(slot, { id: items[slot].id, trans });
+    }
+    if (valid) {
+      items.forEach((_, index) => {
+        const hit = matched.get(index);
+        if (hit) outputs.push(hit);
+      });
+    }
+  } catch {
+    // Parser exceptions can include source excerpts. Keep only fixed labels and counts.
+    stats.rootShape = 'invalid';
+  }
+  return result;
+}
+
+export interface YamlDecodeOptions {
+  scene?: TranslationScene | 'service-test';
+  assistant?: AssistantConfig;
+  /** Fixed shape labels and counts only, scoped to this request. */
+  onYamlFailure?: (summary: string) => void;
+}
+
 function parseRawYamlBatch(
-  yamlBody: string,
-  scene?: TranslationScene | 'service-test',
-  assistant?: AssistantConfig,
-): RawParsedYamlItem[] {
-  if (!yamlBody.trim()) return [];
+  raw: string,
+  items: readonly BatchItemInput[],
+  options?: YamlDecodeOptions,
+): BatchItemOutput[] {
+  const yamlBody = extractCleanYamlPayload(raw);
   const { transFields, sourceFields } = resolveTransFieldCandidates(
-    scene,
-    assistant,
+    options?.scene,
+    options?.assistant,
   );
 
-  const primary = tryPrimaryYamlLibraryParse(yamlBody, transFields);
+  const primary = yamlBody ? tryPrimaryYamlLibraryParse(yamlBody, transFields) ?? [] : [];
   const fallback = parseYamlItemsStateMachine(
     yamlBody,
     transFields,
     sourceFields,
   );
 
-  if (primary && primary.length >= fallback.length && primary.length > 0) {
-    return primary;
+  const paths = primary.length >= fallback.length ? [primary, fallback] : [fallback, primary];
+  for (const path of paths) {
+    const aligned = alignParsedItemsStrictlyById(path, items);
+    if (aligned.length) return aligned;
   }
-  return fallback.length > 0 ? fallback : (primary ?? []);
+  const { outputs, stats } = inspectYamlRecovery(yamlBody, items, transFields, sourceFields);
+  if (!outputs.length && options?.onYamlFailure) {
+    const tags = raw.match(/<\/?yaml\b/gi)?.length ?? 0;
+    options.onYamlFailure(
+      `rootShape=${stats.rootShape}, candidates=${stats.candidates}, fieldHits=${stats.fieldHits}, idHits=${stats.idHits}, tags=${tags}`,
+    );
+  }
+  return outputs;
 }
 
 export class YamlPromptCodec implements PromptCodec {
@@ -603,22 +746,14 @@ export class YamlPromptCodec implements PromptCodec {
   decode(
     rawOutput: string,
     items: readonly BatchItemInput[],
-    options?: {
-      scene?: TranslationScene | 'service-test';
-      assistant?: AssistantConfig;
-    },
+    options?: YamlDecodeOptions,
   ): BatchItemOutput[] {
-    const yamlBody = extractCleanYamlPayload(rawOutput, false, false);
-    const parsed = parseRawYamlBatch(yamlBody, options?.scene, options?.assistant);
-    return alignParsedItemsStrictlyById(parsed, items);
+    return parseRawYamlBatch(rawOutput, items, options);
   }
 
   createStreamParser(
     items: readonly BatchItemInput[],
-    options?: {
-      scene?: TranslationScene | 'service-test';
-      assistant?: AssistantConfig;
-    },
+    options?: YamlDecodeOptions,
   ): CodecStreamParser {
     let buffer = '';
     const finalizedTransById = new Map<number, string>();

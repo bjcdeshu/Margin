@@ -1,6 +1,7 @@
 import { Fragment, type ComponentChildren } from 'preact';
 import { BRAND } from '@shared/brand';
 import { Icon, type IconName } from './PaperPrimitives';
+import { navigateGroup } from './group-navigation';
 
 export interface NavRailItem<T extends string = string> {
   id: T;
@@ -59,7 +60,8 @@ export function PaperShell<T extends string = string>({
 
       <div class="mp-studio-body">
         {navItems && navItems.length > 0 ? (
-          <nav class="mp-nav-rail" role="tablist" aria-label={navAriaLabel}>
+          <nav class="mp-nav-rail" role="tablist" aria-label={navAriaLabel}
+            aria-orientation="vertical" onKeyDown={navigateGroup}>
             {navItems.map((item) => {
               const active = item.id === activeNav;
               const heading =
@@ -75,6 +77,9 @@ export function PaperShell<T extends string = string>({
                   <button
                     type="button"
                     role="tab"
+                    id={`settings-tab-${item.id}`}
+                    tabIndex={active ? 0 : -1}
+                    aria-controls="settings-panel"
                     class="mp-nav-item"
                     aria-selected={active ? 'true' : 'false'}
                     onClick={() => onSelectNav?.(item.id)}
@@ -103,8 +108,11 @@ export function PaperShell<T extends string = string>({
         ) : null}
 
         <main class="mp-studio-main">
-          {masthead}
-          {children}
+          <div id="settings-panel" role={activeNav ? 'tabpanel' : undefined}
+            aria-labelledby={activeNav ? `settings-tab-${activeNav}` : undefined}>
+            {masthead}
+            {children}
+          </div>
         </main>
       </div>
     </div>

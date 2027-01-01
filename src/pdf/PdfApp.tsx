@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { BRAND } from '@shared/brand';
 import { SUPPORTED_LANGUAGES, createDefaultMarginConfig } from '@shared/constants';
@@ -88,6 +88,7 @@ interface PdfPageRowProps {
   totalPages: number;
   pdfDoc: PDFDocumentProxy;
   zoom: number;
+  paused: boolean;
   docTitle: string;
   docUrl: string;
   sourceLang: string;
@@ -101,6 +102,7 @@ function PdfPageRow({
   totalPages,
   pdfDoc,
   zoom,
+  paused,
   docTitle,
   docUrl,
   sourceLang,
@@ -110,9 +112,12 @@ function PdfPageRow({
 }: PdfPageRowProps) {
   const rowRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const mountedRef = useRef(true);
-  const transGenRef = useRef(0);
-  const visionGenRef = useRef(0);
+  const visionRequest = useRef<AbortController | null>(null);
+  // A paused page resumes at its first unfinished chunk. null means done or failed.
+  const nextOffset = useRef<number | null>(0);
+  // Row keys include docLoadId: manual permission never carries to a new file.
+  const [manualAttempts, setManualAttempts] = useState(0);
+  const [canvasReady, setCanvasReady] = useState(false);
   const prevLangPairRef = useRef(`${sourceLang}::${targetLang}`);
   const [inView, setInView] = useState(pageNumber <= 2);
   const [state, setState] = useState<PageTranslationState>({
@@ -124,31 +129,28 @@ function PdfPageRow({
     visionLoading: false,
   });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      transGenRef.current += 1;
-      visionGenRef.current += 1;
-    };
-  }, []);
+  useLayoutEffect(() => () => visionRequest.current?.abort(), [sourceLang, targetLang, paused]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const nextPair = `${sourceLang}::${targetLang}`;
-    if (prevLangPairRef.current === nextPair) return;
+    const changed = prevLangPairRef.current !== nextPair;
+    if (!changed && !paused) return;
     prevLangPairRef.current = nextPair;
-    visionGenRef.current += 1;
-    setState((prev) => ({
-      ...prev,
-      visionLoading: false,
-      visionRegions: undefined,
-      visionFallbackText: undefined,
-    }));
-  }, [sourceLang, targetLang]);
+    if (changed) nextOffset.current = 0;
+    setState((prev) => {
+      if (!changed && !prev.visionLoading && !prev.translatingText) return prev;
+      return {
+        ...prev,
+        visionLoading: false,
+        translatingText: false,
+        ...(changed && { translations: {}, visionRegions: undefined, visionFallbackText: undefined }),
+      };
+    });
+  }, [sourceLang, targetLang, paused]);
 
   useEffect(() => {
     const el = rowRef.current;
-    if (!el || inView) return;
+    if (!el) return;
     if (typeof IntersectionObserver === 'undefined') {
       setInView(true);
       return;
@@ -156,32 +158,28 @@ function PdfPageRow({
 
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setInView(true);
-          observer.disconnect();
-        }
+        const last = entries.at(-1);
+        if (last) setInView(last.isIntersecting);
       },
       { rootMargin: '800px 0px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
-  }, [inView]);
+  }, []);
 
   const translateParagraphBatch = useCallback(
-    async (paragraphs: string[]) => {
-      if (paragraphs.length === 0) return;
-      const gen = ++transGenRef.current;
+    async (paragraphs: string[], signal: AbortSignal) => {
+      if (nextOffset.current === null) return;
       setState((prev) => ({
         ...prev,
-        translations: {},
         translatingText: true,
         error: undefined,
       }));
 
       const chunkSize = 10;
       try {
-        for (let offset = 0; offset < paragraphs.length; offset += chunkSize) {
-          if (!mountedRef.current || gen !== transGenRef.current) return;
+        for (let offset = nextOffset.current; offset < paragraphs.length; offset += chunkSize) {
+          if (signal.aborted) return;
           const slice = paragraphs.slice(offset, offset + chunkSize);
           const response = await requestBatchTranslation({
             requestId: `pdf-p${pageNumber}-${offset}-${Date.now()}`,
@@ -194,9 +192,9 @@ function PdfPageRow({
               domain: 'pdf.margin.local',
               title: docTitle,
             },
-          });
+          }, signal);
 
-          if (!mountedRef.current || gen !== transGenRef.current) return;
+          if (signal.aborted) return;
 
           if (!response.ok) {
             setState((prev) => ({
@@ -206,6 +204,7 @@ function PdfPageRow({
             break;
           }
 
+          nextOffset.current = offset + chunkSize;
           setState((prev) => {
             const nextMap = { ...prev.translations };
             for (const out of response.items) {
@@ -215,14 +214,15 @@ function PdfPageRow({
           });
         }
       } catch (err) {
-        if (mountedRef.current && gen === transGenRef.current) {
+        if (!signal.aborted) {
           setState((prev) => ({
             ...prev,
             error: err instanceof Error ? err.message : String(err),
           }));
         }
       } finally {
-        if (mountedRef.current && gen === transGenRef.current) {
+        if (!signal.aborted) {
+          nextOffset.current = null;
           setState((prev) => ({ ...prev, translatingText: false }));
         }
       }
@@ -230,9 +230,9 @@ function PdfPageRow({
     [pageNumber, sourceLang, targetLang, docUrl, docTitle],
   );
 
-  // Render Canvas once visible (cancels in-flight renderTask on rapid zoom/unmount)
-  useEffect(() => {
-    if (!inView) return;
+  useLayoutEffect(() => {
+    setCanvasReady(false);
+    if (!inView || paused) return;
     let cancelled = false;
     let renderTask: { promise: Promise<unknown>; cancel?: () => void } | null = null;
 
@@ -258,6 +258,8 @@ function PdfPageRow({
             ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
             renderTask = page.render({ canvasContext: ctx, viewport });
             await renderTask.promise;
+            renderTask = null;
+            if (!cancelled) setCanvasReady(true);
           }
         }
       } catch (err) {
@@ -279,11 +281,21 @@ function PdfPageRow({
         // Ignore cancel errors on already-settled render tasks
       }
     };
-  }, [inView, pdfDoc, pageNumber, zoom]);
+  }, [inView, pdfDoc, pageNumber, zoom, paused]);
+
+  // Keep CSS dimensions for scroll anchoring, release only the backing bitmap.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !inView) return;
+    return () => {
+      canvas.width = 0;
+      canvas.height = 0;
+    };
+  }, [inView]);
 
   // Extract page text once visible (independent of zoom)
   useEffect(() => {
-    if (!inView) return;
+    if (!inView || state.extracted) return;
     let cancelled = false;
 
     void (async () => {
@@ -315,22 +327,25 @@ function PdfPageRow({
     return () => {
       cancelled = true;
     };
-  }, [inView, pdfDoc, pageNumber]);
+  }, [inView, pdfDoc, pageNumber, state.extracted]);
 
   // Translate extracted paragraphs and re-translate automatically when sourceLang/targetLang changes
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (
+      paused ||
+      nextOffset.current === null ||
       !state.extracted ||
-      state.isLikelyScanned ||
+      (state.isLikelyScanned && manualAttempts === 0) ||
       state.paragraphs.length === 0
     ) {
       return;
     }
-    void translateParagraphBatch(state.paragraphs);
-    return () => {
-      transGenRef.current += 1;
-    };
+    const controller = new AbortController();
+    void translateParagraphBatch(state.paragraphs, controller.signal);
+    return () => controller.abort();
   }, [
+    paused,
+    manualAttempts,
     state.extracted,
     state.isLikelyScanned,
     state.paragraphs,
@@ -339,9 +354,11 @@ function PdfPageRow({
 
   const handleVisionScanTranslate = async () => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    if (!canvas || !canvasReady || paused || !inView) return;
 
-    const myGen = ++visionGenRef.current;
+    visionRequest.current?.abort();
+    const controller = new AbortController();
+    visionRequest.current = controller;
     setState((prev) => ({ ...prev, visionLoading: true, error: undefined }));
     try {
       const imageDataUrl = canvasToScaledWebpDataUrl(canvas, 1536, 0.86);
@@ -351,9 +368,9 @@ function PdfPageRow({
         fromLang: sourceLang,
         toLang: targetLang,
         pageUrl: docUrl,
-      });
+      }, controller.signal);
 
-      if (!mountedRef.current || myGen !== visionGenRef.current) return;
+      if (controller.signal.aborted) return;
 
       if (!res.ok) {
         setState((prev) => ({
@@ -371,15 +388,18 @@ function PdfPageRow({
         visionFallbackText: res.fallbackFullText,
       }));
     } catch (err) {
-      if (!mountedRef.current || myGen !== visionGenRef.current) return;
+      if (controller.signal.aborted) return;
       setState((prev) => ({
         ...prev,
         visionLoading: false,
         error: err instanceof Error ? err.message : String(err),
       }));
+    } finally {
+      if (visionRequest.current === controller) visionRequest.current = null;
     }
   };
 
+  const translationTabIndex = pdfTheme === 'mask' ? 0 : undefined;
   const transClass =
     pdfTheme === 'mask'
       ? 'mp-pdf-para-trans mp-pdf-para-trans--mask'
@@ -388,7 +408,13 @@ function PdfPageRow({
   return (
     <section ref={rowRef} class="mp-pdf-page-row" data-page-number={pageNumber}>
       <div class="mp-pdf-canvas-pane">
-        <canvas ref={canvasRef} class="mp-pdf-canvas" />
+        <canvas
+          ref={canvasRef}
+          class="mp-pdf-canvas"
+          width={0}
+          height={0}
+          aria-label={lang === 'en' ? `Original page ${pageNumber}` : `第 ${pageNumber} 页原文`}
+        />
       </div>
 
       <div class="mp-pdf-reading-pane">
@@ -416,8 +442,13 @@ function PdfPageRow({
               <button
                 type="button"
                 class="mp-btn mp-btn--sm"
-                disabled={state.translatingText}
-                onClick={() => void translateParagraphBatch(state.paragraphs)}
+                disabled={paused || state.translatingText}
+                aria-label={lang === 'en' ? `Retranslate page ${pageNumber}` : `重译本页（第 ${pageNumber} 页）`}
+                onClick={() => {
+                  nextOffset.current = 0;
+                  setState((prev) => ({ ...prev, translations: {} }));
+                  setManualAttempts((count) => count + 1);
+                }}
               >
                 ↻ {lang === 'en' ? 'Retranslate' : '重译本页'}
               </button>
@@ -426,7 +457,7 @@ function PdfPageRow({
             <button
               type="button"
               class={state.isLikelyScanned ? 'mp-btn mp-btn--solid mp-btn--sm' : 'mp-btn mp-btn--sm'}
-              disabled={!inView || state.visionLoading}
+              disabled={!inView || paused || !canvasReady || state.visionLoading}
               onClick={() => void handleVisionScanTranslate()}
             >
               {state.visionLoading
@@ -441,12 +472,12 @@ function PdfPageRow({
         </div>
 
         {state.error ? (
-          <div class="mp-editorial-note" style={{ borderLeftColor: 'var(--danger-ink)' }}>
+          <div role="alert" aria-live="assertive" class="mp-editorial-note" style={{ borderLeftColor: 'var(--danger-ink)' }}>
             {state.error}
           </div>
         ) : null}
 
-        {!inView ? (
+        {!inView && !state.extracted ? (
           <p class="mp-muted" style={{ fontSize: '12.5px' }}>
             {lang === 'en'
               ? 'Scroll closer to render and translate this page…'
@@ -459,7 +490,7 @@ function PdfPageRow({
             {state.visionRegions.map((reg, idx) => (
               <div key={idx} class="mp-pdf-para">
                 {reg.src ? <div class="mp-pdf-para-src">{reg.src}</div> : null}
-                <div class={transClass} tabIndex={0}>
+                <div class={transClass} tabIndex={translationTabIndex}>
                   {reg.trans}
                 </div>
               </div>
@@ -467,7 +498,7 @@ function PdfPageRow({
           </div>
         ) : state.visionFallbackText ? (
           <div class="mp-pdf-para">
-            <div class={transClass} tabIndex={0} style={{ whiteSpace: 'pre-wrap' }}>
+            <div class={transClass} tabIndex={translationTabIndex} style={{ whiteSpace: 'pre-wrap' }}>
               {state.visionFallbackText}
             </div>
           </div>
@@ -476,7 +507,7 @@ function PdfPageRow({
         {state.paragraphs.map((para, idx) => (
           <div key={idx} class="mp-pdf-para">
             <div class="mp-pdf-para-src">{para}</div>
-            <div class={transClass} tabIndex={0}>
+            <div class={transClass} tabIndex={translationTabIndex}>
               {state.translations[idx] ?? (
                 <span class="mp-muted" style={{ fontSize: '12.5px' }}>
                   {state.translatingText
@@ -503,8 +534,11 @@ export function PdfApp() {
   const [urlInput, setUrlInput] = useState<string>('');
   const [loadingDoc, setLoadingDoc] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<'saving' | 'saved' | 'error'>();
+  const saveSeq = useRef(0);
   const [dragging, setDragging] = useState(false);
   const [zoom, setZoom] = useState(1.15);
+  const [renderZoom, setRenderZoom] = useState(zoom);
   const [pdfTheme, setPdfTheme] = useState<PdfThemeMode>('none');
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -514,12 +548,19 @@ export function PdfApp() {
   );
   const openSeqRef = useRef(0);
 
-  useUiColorMode(config.uiColorMode);
+  useUiColorMode(config.uiColorMode, config.interfaceLang);
+
+  // Update the percentage immediately but only rasterize the final zoom.
+  useLayoutEffect(() => {
+    if (renderZoom === zoom) return;
+    const timer = window.setTimeout(() => setRenderZoom(zoom), 80);
+    return () => window.clearTimeout(timer);
+  }, [zoom, renderZoom]);
 
   const openPdfFromDataOrUrl = useCallback(
-    async (source: { url?: string; data?: ArrayBuffer; name: string }) => {
+    async (source: { url?: string; file?: File; name: string }) => {
       let validatedUrl: string | undefined;
-      if (!source.data) {
+      if (!source.file) {
         const checked = validateRemotePdfUrl(source.url ?? '');
         if (!checked) {
           setDocError('Only http:// and https:// PDF URLs are supported.');
@@ -539,11 +580,11 @@ export function PdfApp() {
       setLoadingDoc(true);
       setDocError(null);
       try {
-        const pdfjs = await loadPdfJsLazy();
+        const [pdfjs, data] = await Promise.all([loadPdfJsLazy(), source.file?.arrayBuffer()]);
         if (seq !== openSeqRef.current) return;
 
-        const task = source.data
-          ? pdfjs.getDocument({ data: new Uint8Array(source.data) })
+        const task = data
+          ? pdfjs.getDocument({ data: new Uint8Array(data) })
           : pdfjs.getDocument({ url: validatedUrl! });
         activeLoadingTaskRef.current = task as {
           destroy?: () => Promise<void> | void;
@@ -583,14 +624,17 @@ export function PdfApp() {
 
   useEffect(() => {
     let active = true;
+    let receivedUpdate = false;
     void getMarginConfig().then((loaded) => {
-      if (!active) return;
+      if (!active || receivedUpdate) return;
       setConfig(loaded);
       setPdfTheme(loaded.webpage.theme === 'mask' ? 'mask' : 'none');
     });
 
     const unsub = onMarginConfigChanged((incoming) => {
-      if (active) setConfig(incoming);
+      if (!active) return;
+      receivedUpdate = true;
+      setConfig(incoming);
     });
 
     // Support ?file=<url> only in top-level window and strictly for http:/https: URLs
@@ -630,11 +674,21 @@ export function PdfApp() {
 
   const handleLocalFile = async (file?: File) => {
     if (!file) return;
-    const buf = await file.arrayBuffer();
-    await openPdfFromDataOrUrl({ data: buf, name: file.name });
+    await openPdfFromDataOrUrl({ file, name: file.name });
   };
 
   const lang = config.interfaceLang;
+  const savePreference = async (patch: Partial<Pick<MarginConfig, 'targetLang' | 'uiColorMode'>>) => {
+    const seq = ++saveSeq.current;
+    setConfig((prev) => ({ ...prev, ...patch }));
+    setSaveStatus('saving');
+    try {
+      await updateMarginConfig((draft) => Object.assign(draft, patch));
+      if (seq === saveSeq.current) setSaveStatus('saved');
+    } catch {
+      if (seq === saveSeq.current) setSaveStatus('error');
+    }
+  };
   const targetLangOptions = SUPPORTED_LANGUAGES.filter((l) => l.code !== 'auto');
 
   const pageNumbers = pdfDoc
@@ -659,10 +713,12 @@ export function PdfApp() {
       <input
         ref={fileInputRef}
         type="file"
+        aria-label={lang === 'en' ? 'Local PDF file' : '本地 PDF 文件'}
         accept=".pdf,application/pdf"
         style={{ display: 'none' }}
         onChange={(e) => {
           const file = (e.currentTarget as HTMLInputElement).files?.[0];
+          e.currentTarget.value = '';
           if (file) void handleLocalFile(file);
         }}
       />
@@ -691,6 +747,8 @@ export function PdfApp() {
               <button
                 type="button"
                 class="mp-btn mp-btn--sm"
+                aria-label={lang === 'en' ? 'Zoom out' : '缩小'}
+                disabled={zoom <= 0.65}
                 onClick={() => setZoom((z) => Math.max(0.65, Math.round((z - 0.15) * 100) / 100))}
               >
                 −
@@ -699,6 +757,8 @@ export function PdfApp() {
               <button
                 type="button"
                 class="mp-btn mp-btn--sm"
+                aria-label={lang === 'en' ? 'Zoom in' : '放大'}
+                disabled={zoom >= 2.4}
                 onClick={() => setZoom((z) => Math.min(2.4, Math.round((z + 0.15) * 100) / 100))}
               >
                 +
@@ -721,11 +781,7 @@ export function PdfApp() {
             aria-label={lang === 'en' ? 'Target Language' : '目标语言'}
             value={config.targetLang}
             onChange={(e) => {
-              const nextLang = (e.currentTarget as HTMLSelectElement).value;
-              setConfig((prev) => ({ ...prev, targetLang: nextLang }));
-              void updateMarginConfig((draft) => {
-                draft.targetLang = nextLang;
-              });
+              void savePreference({ targetLang: e.currentTarget.value });
             }}
           >
             {targetLangOptions.map((entry) => (
@@ -743,12 +799,7 @@ export function PdfApp() {
               { value: 'system', label: shortLabelForColorMode('system', lang) },
             ]}
             value={config.uiColorMode}
-            onChange={(mode: UiColorMode) => {
-              setConfig((prev) => ({ ...prev, uiColorMode: mode }));
-              void updateMarginConfig((draft) => {
-                draft.uiColorMode = mode;
-              });
-            }}
+            onChange={(mode: UiColorMode) => void savePreference({ uiColorMode: mode })}
           />
 
           <button
@@ -761,9 +812,17 @@ export function PdfApp() {
         </div>
       </header>
 
+      <span role="status" class="mp-visually-hidden" aria-live="polite">
+        {saveStatus === 'saved' ? (lang === 'en' ? 'Settings saved' : '设置已保存') : null}
+      </span>
+      {saveStatus === 'error' ? (
+        <div role="alert" aria-live="assertive" class="mp-editorial-note">
+          {lang === 'en' ? 'Could not save reader settings.' : '阅读器设置保存失败。'}
+        </div>
+      ) : null}
       {docError ? (
         <div style={{ maxWidth: '720px', margin: '18px auto 0', width: '100%', padding: '0 24px' }}>
-          <div class="mp-editorial-note" style={{ borderLeftColor: 'var(--danger-ink)' }}>
+          <div role="alert" aria-live="assertive" class="mp-editorial-note" style={{ borderLeftColor: 'var(--danger-ink)' }}>
             {docError}
           </div>
         </div>
@@ -809,6 +868,7 @@ export function PdfApp() {
             <div style={{ display: 'flex', gap: '8px', width: '100%', maxWidth: '460px', marginTop: '8px' }}>
               <input
                 type="url"
+                aria-label={lang === 'en' ? 'PDF URL' : 'PDF 链接'}
                 class="mp-input mp-input--mono"
                 style={{ flex: 1 }}
                 placeholder="https://arxiv.org/pdf/....pdf"
@@ -839,7 +899,8 @@ export function PdfApp() {
               pageNumber={pageNumber}
               totalPages={pdfDoc.numPages}
               pdfDoc={pdfDoc}
-              zoom={zoom}
+              zoom={renderZoom}
+              paused={loadingDoc || renderZoom !== zoom}
               docTitle={docTitle}
               docUrl={docUrl}
               sourceLang={config.sourceLang}

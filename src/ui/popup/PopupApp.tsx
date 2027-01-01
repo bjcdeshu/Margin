@@ -27,6 +27,7 @@ import {
 import {
   EditorialBadge,
   Icon,
+  navigateGroup,
   SegmentedControl,
   createSaveTracker,
   formatLanguageOption,
@@ -157,7 +158,7 @@ export function PopupApp({
     trackerRef.current.getState(),
   );
 
-  useUiColorMode(config.uiColorMode);
+  useUiColorMode(config.uiColorMode, config.interfaceLang);
 
   const syncConfigState = useCallback((next: MarginConfig) => {
     configRef.current = next;
@@ -589,7 +590,10 @@ export function PopupApp({
     (item) => item.code !== 'auto',
   );
 
-  const bannerError = pageState.lastError || (commandNotice?.isError ? commandNotice.text : null);
+  const saveError = saveState.status === 'error'
+    ? saveState.errorMessage || (lang === 'en' ? 'Save failed' : '保存失败')
+    : null;
+  const bannerError = saveError || pageState.lastError || (commandNotice?.isError ? commandNotice.text : null);
   const bannerInfo = !bannerError ? commandNotice?.text : null;
 
   const translating = pageState.inFlightBlocks > 0;
@@ -602,11 +606,14 @@ export function PopupApp({
       <header class="mp-popup-header">
         <div class="mp-popup-header-brand">
           <span class="mp-wordmark">{BRAND.name}</span>
-          {saveState.status === 'saved' ? (
-            <EditorialBadge tone="ok" dataTestId="popup-save-pill">
-              {lang === 'en' ? 'Saved' : '已保存'}
-            </EditorialBadge>
-          ) : pageState.lastError ? (
+          <span role="status" aria-live="polite" aria-atomic="true" class="mp-save-feedback">
+            {saveState.status === 'saved' ? (
+              <EditorialBadge tone="ok" dataTestId="popup-save-pill">
+                {lang === 'en' ? 'Saved' : '已保存'}
+              </EditorialBadge>
+            ) : null}
+          </span>
+          {saveState.status === 'saved' ? null : pageState.lastError ? (
             <EditorialBadge tone="danger" dataTestId="popup-page-badge">
               {lang === 'en' ? 'Error' : '翻译异常'}
             </EditorialBadge>
@@ -671,6 +678,8 @@ export function PopupApp({
           <button
             type="button"
             data-testid="popup-toggle-page"
+            aria-pressed={pageState.active}
+            aria-keyshortcuts="Alt+A"
             disabled={isUnsupportedTab}
             class={
               pageState.active
@@ -698,6 +707,8 @@ export function PopupApp({
             type="button"
             class="mp-btn mp-popup-secondary-btn"
             data-testid="popup-whole-page"
+            aria-label={lang === 'en' ? 'Full page translation' : '全文翻译'}
+            aria-keyshortcuts="Alt+W"
             disabled={isUnsupportedTab}
             title={
               lang === 'en'
@@ -718,6 +729,7 @@ export function PopupApp({
             class="mp-popup-banner mp-popup-banner--error"
             data-testid="popup-status-banner"
             role="alert"
+            aria-live="assertive"
           >
             {bannerError}
           </div>
@@ -726,6 +738,7 @@ export function PopupApp({
             class="mp-popup-banner"
             data-testid="popup-status-banner"
             role="status"
+            aria-live="polite"
           >
             {bannerInfo}
           </div>
@@ -801,6 +814,8 @@ export function PopupApp({
               type="button"
               class="mp-btn mp-btn--ghost mp-btn--sm"
               data-testid="popup-toggle-mask"
+              aria-pressed={pageState.maskRevealed}
+              aria-keyshortcuts="Alt+M"
               onClick={() => void dispatchTabAction('margin:cmd:toggle-mask')}
             >
               <Icon name="eye" size={13} />
@@ -877,6 +892,7 @@ export function PopupApp({
             type="button"
             class="mp-popup-toggle-pill mp-popup-toggle-pill--launch"
             data-testid="popup-open-pdf"
+            aria-label={lang === 'en' ? 'Open Bilingual PDF Reader' : '打开双语 PDF 阅读器'}
             onClick={handleOpenPdfReader}
             title={
               lang === 'en'
@@ -918,6 +934,7 @@ export function PopupApp({
               <div
                 class="mp-popup-site-pills"
                 role="radiogroup"
+                onKeyDown={navigateGroup}
                 aria-label={
                   lang === 'en'
                     ? 'Site Auto-Translate Rule'
@@ -930,6 +947,7 @@ export function PopupApp({
                   role="radio"
                   class="mp-popup-site-pill"
                   data-testid="popup-site-rule-follow"
+                  tabIndex={siteAutoRule === 'follow' ? 0 : -1}
                   aria-checked={siteAutoRule === 'follow' ? 'true' : 'false'}
                   onClick={() => void handleSelectSiteAutoRule('follow')}
                 >
@@ -941,6 +959,7 @@ export function PopupApp({
                   role="radio"
                   class="mp-popup-site-pill"
                   data-testid="popup-site-rule-always"
+                  tabIndex={siteAutoRule === 'always' ? 0 : -1}
                   aria-checked={siteAutoRule === 'always' ? 'true' : 'false'}
                   onClick={() => void handleSelectSiteAutoRule('always')}
                 >
@@ -951,6 +970,7 @@ export function PopupApp({
                   role="radio"
                   class="mp-popup-site-pill"
                   data-testid="popup-site-rule-never"
+                  tabIndex={siteAutoRule === 'never' ? 0 : -1}
                   aria-checked={siteAutoRule === 'never' ? 'true' : 'false'}
                   onClick={() => void handleSelectSiteAutoRule('never')}
                 >

@@ -89,6 +89,7 @@
 }
 
 .mp-pdf-canvas-pane {
+  min-height: 182px; /* Reserve the original placeholder height before first render. */
   display: flex;
   flex-direction: column;
   align-items: center;

@@ -16,6 +16,8 @@ import {
   extractTimedTextTrackIdentity,
   normalizeYoutubeLangTag,
   extractYoutubeVideoId,
+  hasDetachedYoutubePlayback,
+  isYoutubePlaybackPath,
   isTimedTextUrl,
   isProvisionalYoutubeTrack,
   isStaleYoutubeTranscript,
@@ -697,13 +699,15 @@ export function createYoutubeMainController(
   }
 
   function isPlaybackPage(): boolean {
-    const pathname = win.location?.pathname ?? '';
-    return (
-      pathname === '/watch' ||
-      pathname.startsWith('/live/') ||
-      pathname.startsWith('/shorts/') ||
-      pathname.startsWith('/embed/')
-    );
+    return isYoutubePlaybackPath(win.location?.pathname ?? '');
+  }
+
+  function pageVideoId(): string {
+    if (isPlaybackPage()) return resolveActiveYoutubeVideoId();
+    if (!currentVideoId) return '';
+    // A pending open is still cancellable. Only retain an established PiP.
+    return (pipPlayer.getVideoMode() && pipPlayer.isActive()) || hasDetachedYoutubePlayback(win, doc)
+      ? currentVideoId : '';
   }
 
   function hasTranslatedTrackParam(trackUrl: string): boolean {
@@ -2898,7 +2902,7 @@ export function createYoutubeMainController(
   }
 
   function emitPlayheadTick(video: HTMLVideoElement, seeked = false): void {
-    const vid = resolveActiveYoutubeVideoId();
+    const vid = pageVideoId();
     if (!vid) return;
     syncActiveVideoId(vid);
     postBridgeMessage({
@@ -2912,6 +2916,8 @@ export function createYoutubeMainController(
   }
 
   function bindActiveVideo(): void {
+    // The source keeps firing timeupdate events after adoption into the PiP document.
+    if (pipPlayer.getVideoMode() === 'moved') return;
     const candidate =
       doc.querySelector<PipCapableVideoElement>('video.html5-main-video') ??
       doc.querySelector<PipCapableVideoElement>('video');
@@ -3085,6 +3091,11 @@ export function createYoutubeMainController(
       button#${PIP_BUTTON_ID}.ytp-button[aria-pressed="true"] {
         opacity: 1;
       }
+      button#${SUBTITLE_TOGGLE_BUTTON_ID}.ytp-button:focus-visible,
+      button#${PIP_BUTTON_ID}.ytp-button:focus-visible {
+        outline: 2px solid currentColor !important;
+        outline-offset: -4px !important;
+      }
       button#${SUBTITLE_TOGGLE_BUTTON_ID}.ytp-button > svg,
       button#${PIP_BUTTON_ID}.ytp-button > svg {
         width: 28px !important;
@@ -3122,7 +3133,6 @@ export function createYoutubeMainController(
       appearance: 'none',
       background: 'transparent',
       border: 'none',
-      outline: 'none',
       cursor: 'pointer',
       width: '48px',
       flex: '0 0 48px',
@@ -3213,7 +3223,6 @@ export function createYoutubeMainController(
       const flag = subtitlesEnabled ? 'true' : 'false';
       if (subBtn.dataset.marginActive !== flag) {
         subBtn.dataset.marginActive = flag;
-        subBtn.setAttribute('aria-pressed', flag);
         subBtn.replaceChildren(createSubtitleToggleIcon(subtitlesEnabled));
       }
       let label = isZh ? 'Margin 双语字幕：已开启' : 'Margin Bilingual Subtitles: On';
@@ -3222,10 +3231,7 @@ export function createYoutubeMainController(
       else if (acquisitionStatus === 'unavailable') {
         label = isZh ? 'Margin 双语字幕：YouTube 字幕暂不可用' : 'Margin Bilingual Subtitles: YouTube Captions Unavailable';
       }
-      if (subBtn.title !== label) {
-        subBtn.title = label;
-        subBtn.setAttribute('aria-label', label);
-      }
+      syncToggleAttributes(subBtn, flag, label);
     }
 
     const pipBtn = doc.getElementById(PIP_BUTTON_ID) as HTMLButtonElement | null;
@@ -3234,19 +3240,19 @@ export function createYoutubeMainController(
       const flag = pipActive ? 'true' : 'false';
       if (pipBtn.dataset.marginPipActive !== flag) {
         pipBtn.dataset.marginPipActive = flag;
-        pipBtn.setAttribute('aria-pressed', flag);
-        const label = isZh
-          ? pipActive
-            ? '关闭 Margin 双语画中画'
-            : '开启 Margin 双语画中画'
-          : pipActive
-            ? 'Close Margin Bilingual PiP'
-            : 'Open Margin Bilingual PiP';
-        pipBtn.title = label;
-        pipBtn.setAttribute('aria-label', label);
         pipBtn.replaceChildren(createPipButtonIcon(pipActive));
       }
+      const label = isZh
+        ? pipActive ? '关闭 Margin 双语画中画' : '开启 Margin 双语画中画'
+        : pipActive ? 'Close Margin Bilingual PiP' : 'Open Margin Bilingual PiP';
+      syncToggleAttributes(pipBtn, flag, label);
     }
+  }
+
+  function syncToggleAttributes(button: HTMLButtonElement, flag: string, label: string): void {
+    if (button.title !== label) button.title = label;
+    if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
+    if (button.getAttribute('aria-pressed') !== flag) button.setAttribute('aria-pressed', flag);
   }
 
   function syncNativeCaptionStyleFromPlayer(force = false): void {
@@ -3399,10 +3405,9 @@ export function createYoutubeMainController(
 
   function scanPage(): void {
     if (destroyed) return;
-    const nextVideoId =
-      extractYoutubeVideoId(win.location?.href ?? '') ||
-      (isPlaybackPage() ? resolveActiveYoutubeVideoId() : '');
-    syncActiveVideoId(nextVideoId);
+    syncActiveVideoId(pageVideoId());
+    // Keep listening to the PiP source. A browse-page preview is not a replacement video.
+    if (!isPlaybackPage() && pipPlayer.getVideoMode() && pipPlayer.isActive()) return;
 
     ensurePlayerButtons();
     bindActiveVideo();
@@ -3433,9 +3438,7 @@ export function createYoutubeMainController(
   }
 
   function handleNavigation(): void {
-    const nextVideoId =
-      extractYoutubeVideoId(win.location?.href ?? '') ||
-      (isPlaybackPage() ? resolveActiveYoutubeVideoId() : '');
+    const nextVideoId = pageVideoId();
     if (nextVideoId !== currentVideoId && pipPlayer.isActive()) {
       void pipPlayer.close();
     }
@@ -3477,7 +3480,7 @@ export function createYoutubeMainController(
     }
 
     if (data.type === 'request-active-captions') {
-      const activeVid = resolveActiveYoutubeVideoId() || data.videoId || '';
+      const activeVid = pageVideoId() || (isPlaybackPage() ? data.videoId : '');
       if (!activeVid) return;
       syncActiveVideoId(activeVid, { broadcastPromoted: false });
       replayCapturedTracksForVideo(activeVid);
@@ -3503,7 +3506,7 @@ export function createYoutubeMainController(
       syncPlayerButtons();
       syncNativeCaptionStyleFromPlayer(true);
 
-      const activeVid = resolveActiveYoutubeVideoId();
+      const activeVid = pageVideoId();
       if (activeVid) {
         syncActiveVideoId(activeVid, { broadcastPromoted: false });
         startAudioProbes();
@@ -3575,10 +3578,7 @@ export function createYoutubeMainController(
     if (destroyed) return;
     activeIsolatedInstanceId = '';
     postBridgeMessage({ source: BRAND.ytBridgeSourceMain, type: 'main-controller-ready' });
-    const nextVid =
-      extractYoutubeVideoId(win.location?.href ?? '') ||
-      (isPlaybackPage() ? resolveActiveYoutubeVideoId() : '');
-    syncActiveVideoId(nextVid);
+    syncActiveVideoId(pageVideoId());
     scheduleScan();
   }
 

@@ -19,7 +19,7 @@ import {
 import { BRAND } from '@shared/brand';
 import { resolveProviderIdForScene } from '@shared/constants';
 import { sendTabCommand } from '@shared/messaging';
-import { appendDiagnosticSnapshot, getMarginConfig } from '@shared/storage';
+import { appendDiagnosticSnapshot, getMarginConfigSnapshot, statusPosition } from '@shared/storage';
 import { isUsableSubtitleTranslation } from '../youtube/shared';
 import type {
   BatchItemInput,
@@ -1217,13 +1217,15 @@ export async function handleRuntimeRpcRequest(
   env: BackgroundRouterEnv = {},
 ): Promise<RuntimeRpcResponse> {
   switch (request.type) {
+    case 'margin:status-position':
+      return { ok: true, corner: await statusPosition(request.hostname, request.corner) };
     case 'margin:translate-batch': {
-      const config = await getMarginConfig();
+      const config = await getMarginConfigSnapshot();
       return handleTranslateBatch(request.payload, config, env);
     }
 
     case 'margin:translate-image': {
-      const config = await getMarginConfig();
+      const config = await getMarginConfigSnapshot();
       return handleTranslateImage(request.payload, config, env);
     }
 
@@ -1237,7 +1239,7 @@ export async function handleRuntimeRpcRequest(
     }
 
     case 'margin:test-provider': {
-      const config = await getMarginConfig();
+      const config = await getMarginConfigSnapshot();
       const testBatch: TranslateBatchRequest = {
         requestId: `service-test-${Date.now()}`,
         scene: 'service-test',
@@ -1305,7 +1307,7 @@ export async function handleRuntimeRpcRequest(
       void cache.getStats().catch(() => {});
 
       try {
-        const config = await getMarginConfig();
+        const config = await getMarginConfigSnapshot();
         const targetScene = request.payload?.scene ?? 'webpage';
         const provId = resolveProviderIdForScene(
           targetScene,
@@ -1371,6 +1373,7 @@ export function isRuntimeRpcRequest(msg: unknown): msg is RuntimeRpcRequest {
     t === 'margin:translate-image' ||
     t === 'margin:fetch-image-data-url' ||
     t === 'margin:test-provider' ||
+    t === 'margin:status-position' ||
     t === 'margin:get-translation-cache-stats' ||
     t === 'margin:clear-translation-cache' ||
     t === 'margin:warmup'
@@ -1438,7 +1441,7 @@ export function attachStreamTranslationPort(
       return;
     }
 
-    if (msg.type === 'start') {
+    if (msg.type === 'start' || msg.type === 'start-image') {
       const payload = msg.payload;
       const existingController = activeControllers.get(payload.requestId);
       if (existingController) {
@@ -1449,12 +1452,17 @@ export function attachStreamTranslationPort(
 
       void (async () => {
         try {
-          const config = await getMarginConfig();
+          const config = await getMarginConfigSnapshot();
           if (controller.signal.aborted || portDisconnected) {
             return;
           }
+          if (msg.type === 'start-image') {
+            const response = await handleTranslateImage(msg.payload, config, { ...env, signal: controller.signal });
+            if (!controller.signal.aborted && !portDisconnected) safePost({ type: 'done-image', response });
+            return;
+          }
           const response = await handleTranslateBatch(
-            payload,
+            msg.payload,
             config,
             {
               ...env,

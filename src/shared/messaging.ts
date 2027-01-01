@@ -55,7 +55,12 @@ export function requestBatchTranslation(
 
 export function requestImageTranslation(
   payload: TranslateImageRequest,
+  signal?: AbortSignal,
 ): Promise<TranslateImageResponse> {
+  if (signal?.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  if (signal && typeof globalThis.chrome?.runtime?.connect === 'function') {
+    return runTranslationPort({ type: 'start-image', payload }, {}, signal);
+  }
   return sendRuntimeMessage<TranslateImageResponse>({
     type: 'margin:translate-image',
     payload,
@@ -124,7 +129,19 @@ export function streamBatchTranslation(
     return requestBatchTranslation(payload);
   }
 
-  return new Promise<TranslateBatchResponse>((resolve, reject) => {
+  return runTranslationPort({ type: 'start', payload, ...(!stream ? { stream } : {}) }, callbacks, signal);
+}
+
+type StartMessage = Extract<TranslateStreamPortMessage, { type: 'start' | 'start-image' }>;
+function runTranslationPort(
+  startMsg: Extract<StartMessage, { type: 'start' }>, callbacks: StreamBatchCallbacks, signal?: AbortSignal,
+): Promise<TranslateBatchResponse>;
+function runTranslationPort(
+  startMsg: Extract<StartMessage, { type: 'start-image' }>, callbacks: StreamBatchCallbacks, signal?: AbortSignal,
+): Promise<TranslateImageResponse>;
+function runTranslationPort(startMsg: StartMessage, callbacks: StreamBatchCallbacks, signal?: AbortSignal) {
+  const { payload } = startMsg;
+  return new Promise<TranslateBatchResponse | TranslateImageResponse>((resolve, reject) => {
     const port = chrome.runtime.connect({ name: BRAND.streamPortName });
     let settled = false;
 
@@ -169,7 +186,9 @@ export function streamBatchTranslation(
         callbacks.onItemReady?.(msg.item);
       } else if (msg.type === 'delta' && msg.requestId === payload.requestId) {
         callbacks.onDelta?.(msg.rawDelta);
-      } else if (msg.type === 'done' && msg.response.requestId === payload.requestId) {
+      } else if (((msg.type === 'done' && startMsg.type === 'start') ||
+                  (msg.type === 'done-image' && startMsg.type === 'start-image')) &&
+                 msg.response.requestId === payload.requestId) {
         settled = true;
         cleanup();
         resolve(msg.response);
@@ -189,8 +208,13 @@ export function streamBatchTranslation(
       }
     });
 
-    const startMsg: TranslateStreamPortMessage = { type: 'start', payload, ...(!stream ? { stream } : {}) };
-    port.postMessage(startMsg);
+    try {
+      port.postMessage(startMsg);
+    } catch (error) {
+      settled = true;
+      cleanup();
+      reject(error);
+    }
   });
 }
 

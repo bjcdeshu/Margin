@@ -1,5 +1,6 @@
 export * from './PaperShell';
 export * from './SegmentedControl';
+export * from './group-navigation';
 export * from './FieldRow';
 export * from './ToggleSwitch';
 export * from './StatusPill';

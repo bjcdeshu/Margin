@@ -342,6 +342,8 @@ export interface TranslateBatchResponse {
 }
 
 export type TranslateStreamPortMessage =
+  | { type: 'start-image'; payload: TranslateImageRequest }
+  | { type: 'done-image'; response: TranslateImageResponse }
   | { type: 'start'; payload: TranslateBatchRequest; stream?: boolean }
   | { type: 'cancel'; requestId: string }
   | { type: 'item-ready'; requestId: string; item: BatchItemOutput }
@@ -520,7 +522,10 @@ export interface TranslationCacheStatsResponse {
   dbAvailable: boolean;
 }
 
+export type StatusCorner = 'top-left' | 'top-right' | 'bottom-left' | 'bottom-right';
+
 export type RuntimeRpcRequest =
+  | { type: 'margin:status-position'; hostname: string; corner?: StatusCorner }
   | { type: 'margin:translate-batch'; payload: TranslateBatchRequest }
   | { type: 'margin:translate-image'; payload: TranslateImageRequest }
   | { type: 'margin:fetch-image-data-url'; payload: FetchImageDataUrlRequest }
@@ -537,7 +542,7 @@ export type RuntimeRpcResponse =
   | TranslateImageResponse
   | FetchImageDataUrlResponse
   | TranslationCacheStatsResponse
-  | { ok: boolean; error?: string };
+  | { ok: boolean; error?: string; corner?: StatusCorner };
 
 export type TabCommandMessage =
   | { type: 'margin:cmd:toggle-page'; targetActive?: boolean }

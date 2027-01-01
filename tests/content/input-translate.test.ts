@@ -1,3 +1,4 @@
+import { dispatchTrusted } from './trusted-event';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { createDefaultMarginConfig } from '@shared/constants';
 import type {
@@ -104,33 +105,33 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     });
 
     // Spread outside 650ms window -> should NOT trigger
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }),
     );
     fakeNow += 400;
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }),
     );
     fakeNow += 400; // 800ms since 1st press -> 1st press pruned
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }),
     );
     expect(sentRequests).toHaveLength(0);
 
     // Reset with non-space key, then 3 consecutive Spaces within 650ms!
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: 'a', code: 'KeyA', bubbles: true }),
     );
     fakeNow += 50;
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }),
     );
     fakeNow += 180;
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }),
     );
     fakeNow += 180;
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', {
         key: ' ',
         code: 'Space',
@@ -152,7 +153,7 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     );
 
     // Press Ctrl+Z -> restores exact original Chinese text and fires InputEvent!
-    textarea.dispatchEvent(
+    dispatchTrusted(textarea,
       new KeyboardEvent('keydown', {
         key: 'z',
         code: 'KeyZ',
@@ -207,7 +208,7 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     expect(editor.textContent).toBe('Translated:起草一条论坛回复');
 
     // Cmd+Z (Mac metaKey) undo on contenteditable
-    editor.dispatchEvent(
+    dispatchTrusted(editor,
       new KeyboardEvent('keydown', {
         key: 'z',
         metaKey: true,
@@ -269,7 +270,7 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     expect(pillShadow?.querySelector('.cancel-btn')?.textContent).toBe('Esc');
 
     // Press Escape -> aborts request, hides pill, preserves original input value!
-    window.dispatchEvent(
+    dispatchTrusted(window,
       new KeyboardEvent('keydown', {
         key: 'Escape',
         bubbles: true,
@@ -321,7 +322,7 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     expect(pillHost?.hidden).toBe(true);
 
     // Ctrl+Z restores multi-line original text cleanly
-    editor.dispatchEvent(
+    dispatchTrusted(editor,
       new KeyboardEvent('keydown', {
         key: 'z',
         ctrlKey: true,

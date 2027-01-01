@@ -428,7 +428,7 @@ export function MigrationDiagnosticsTab({
         ) : null}
 
         {importError ? (
-          <div class="mp-editorial-note mp-editorial-note--danger mp-row mp-row--tight">
+          <div role="alert" aria-live="assertive" class="mp-editorial-note mp-editorial-note--danger mp-row mp-row--tight">
             <StatusPill tone="danger">{en ? 'Parse Error' : '解析错误'}</StatusPill>{' '}
             <span class="mp-grow">{importError}</span>
           </div>
@@ -453,6 +453,7 @@ export function MigrationDiagnosticsTab({
           </div>
           <textarea
             class="mp-textarea mp-textarea--mono"
+            aria-label={en ? 'JSON to import' : '待导入的 JSON 配置'}
             data-testid="legacy-json-textarea"
             placeholder='{"translationServices": ..., "customAiAssistants": ...}'
             value={rawImportText}
@@ -511,6 +512,7 @@ export function MigrationDiagnosticsTab({
 
         <SettingGroup>
           <FieldRow
+            htmlFor="export-include-secrets"
             label={en ? 'Include API Keys for Local Backup' : '包含 API 密钥用于本机备份'}
             hint={
               includeSecrets
@@ -525,6 +527,7 @@ export function MigrationDiagnosticsTab({
             <input
               type="checkbox"
               class="mp-checkbox"
+              id="export-include-secrets"
               data-testid="export-include-secrets-checkbox"
               checked={includeSecrets}
               onChange={(e) => {
@@ -581,6 +584,7 @@ export function MigrationDiagnosticsTab({
             <textarea
               readOnly
               class="mp-textarea mp-textarea--mono"
+              aria-label={en ? 'Exported JSON preview' : '导出 JSON 预览'}
               data-testid="export-json-preview"
               value={exportedPreview}
             />

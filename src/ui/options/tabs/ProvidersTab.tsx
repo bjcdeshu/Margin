@@ -22,6 +22,7 @@ import {
   EmptyState,
   FieldRow,
   Icon,
+  navigateGroup,
   SegmentedControl,
   SettingGroup,
   StatusPill,
@@ -438,9 +439,11 @@ export function ProvidersTab({
             <div
               class="mp-provider-list"
               role="tablist"
+              aria-orientation="vertical"
+              onKeyDown={navigateGroup}
               aria-label={en ? 'Provider List' : '渠道列表'}
             >
-              {orderedIds.map((id) => {
+              {orderedIds.map((id, index) => {
                 const p = draft.providers[id];
                 if (!p) return null;
                 const selected = id === activeId;
@@ -449,6 +452,9 @@ export function ProvidersTab({
                     key={id}
                     type="button"
                     role="tab"
+                    id={`provider-tab-${index}`}
+                    aria-controls="provider-panel"
+                    tabIndex={selected ? 0 : -1}
                     class="mp-provider-item"
                     data-enabled={p.enabled ? 'true' : 'false'}
                     aria-selected={selected ? 'true' : 'false'}
@@ -479,7 +485,8 @@ export function ProvidersTab({
 
           {/* Detail */}
           {provider ? (
-            <div class="mp-provider-detail">
+            <div class="mp-provider-detail" id="provider-panel" role="tabpanel"
+              aria-labelledby={`provider-tab-${providerIndex}`}>
               {/* Detail header: identity + actions */}
               <div class="mp-provider-head">
                 <div class="mp-provider-identity">
@@ -572,6 +579,8 @@ export function ProvidersTab({
               {activeTest ? (
                 <div
                   class="mp-card mp-test-card"
+                  role={activeTest.ok ? 'status' : 'alert'}
+                  aria-live={activeTest.ok ? 'polite' : 'assertive'}
                   data-tone={activeTest.ok && activeTest.response ? 'ok' : 'danger'}
                   data-testid="provider-test-result"
                 >
@@ -612,8 +621,9 @@ export function ProvidersTab({
 
               {/* Primary Connection Settings */}
               <SettingGroup label={en ? 'Connection' : '连接'}>
-                <FieldRow label={en ? 'Channel Name' : '渠道显示名称'}>
+                <FieldRow htmlFor="provider-name" label={en ? 'Channel Name' : '渠道显示名称'}>
                   <input
+                    id="provider-name"
                     type="text"
                     class="mp-input mp-input--name"
                     value={provider.name}
@@ -702,6 +712,7 @@ export function ProvidersTab({
                 {/* Base URL + Live Endpoint Path Preview */}
                 <FieldRow
                   stacked
+                  htmlFor="provider-endpoint"
                   label={en ? 'Base URL / Endpoint' : '接口地址 (Base URL)'}
                   hint={
                     en
@@ -713,6 +724,7 @@ export function ProvidersTab({
                     <input
                       type="text"
                       class="mp-input mp-input--mono mp-input--block"
+                      id="provider-endpoint"
                       value={provider.baseUrl}
                       placeholder={PROVIDER_PRESETS[provider.preset]?.defaultEndpoint}
                       onInput={(e) => {
@@ -753,6 +765,7 @@ export function ProvidersTab({
                 {provider.protocol === 'deeplx' ? (
                   <FieldRow
                     stacked
+                    htmlFor="deeplx-endpoints"
                     label={en ? 'DeepLX Rotation Endpoints' : 'DeepLX 多节点轮询地址 (每行或逗号分隔)'}
                     badge={
                       <span class="mp-pill mp-pill--mono">
@@ -762,6 +775,7 @@ export function ProvidersTab({
                   >
                     <textarea
                       class="mp-textarea mp-textarea--mono"
+                      id="deeplx-endpoints"
                       data-testid="deeplx-endpoints-textarea"
                       value={rawEndpointsText}
                       onInput={(e) => {
@@ -807,6 +821,7 @@ export function ProvidersTab({
                         {revealKeys ? (
                           <textarea
                             class="mp-textarea mp-textarea--mono mp-grow"
+                            aria-label={en ? 'API Keys' : 'API 密钥池'}
                             data-testid="api-keys-textarea"
                             placeholder="sk-..."
                             value={rawApiKeysText}
@@ -845,6 +860,7 @@ export function ProvidersTab({
                           type="button"
                           class="mp-btn mp-btn--ghost mp-btn--sm"
                           data-testid="toggle-reveal-keys-btn"
+                          aria-pressed={revealKeys}
                           onClick={() => {
                             setRevealKeys((prev) => {
                               const next = !prev;
@@ -925,6 +941,7 @@ export function ProvidersTab({
                         <input
                           type="text"
                           class="mp-input mp-input--mono mp-grow"
+                          aria-label={en ? 'New model tag' : '新增模型标签'}
                           data-testid="custom-model-tag-input"
                           placeholder={en ? 'Add model tag (e.g. gpt-6-luna)' : '输入新模型后回车或直接保存'}
                           value={customModelInput}
@@ -974,7 +991,7 @@ export function ProvidersTab({
                                 <button
                                   type="button"
                                   class="mp-chip-remove"
-                                  aria-label={`Remove model ${m}`}
+                                  aria-label={en ? `Remove model ${m}` : `移除模型 ${m}`}
                                   onClick={() =>
                                     updateProvider((p) => {
                                       p.models = p.models.filter((item) => item !== m);

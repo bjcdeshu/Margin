@@ -280,6 +280,11 @@ const OVERLAY_SCOPED_CSS = /* css */ `
   background: var(--state-hover-surface);
 }
 
+.mv-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .mv-btn[data-active="true"] {
   background: var(--action-solid);
   color: var(--action-solid-ink);
@@ -368,6 +373,59 @@ export interface MountImageOverlayOptions {
   onClose?: () => void;
 }
 
+interface TrackedOverlay {
+  isAttached: () => boolean;
+  measure: () => (() => void) | undefined;
+  destroy: () => void;
+}
+
+// One set of observers and one pending frame per document, even on long comics.
+function createOverlayTracker(doc: Document) {
+  const win = doc.defaultView || window;
+  const entries = new Map<HTMLImageElement, TrackedOverlay>();
+  let frame: number | null = null;
+  const schedule = () => {
+    if (frame !== null || !entries.size) return;
+    frame = win.requestAnimationFrame(() => {
+      frame = null;
+      // Read all rects before writing any styles to avoid forced layouts.
+      const commits = Array.from(entries.values(), (entry) => entry.measure());
+      for (const commit of commits) commit?.();
+    });
+  };
+  const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
+  const removal = typeof MutationObserver === 'undefined' ? null : new MutationObserver((records) => {
+    if (!records.some((record) => record.removedNodes.length)) return;
+    for (const entry of entries.values()) {
+      if (!entry.isAttached()) entry.destroy();
+    }
+  });
+  removal?.observe(doc, { childList: true, subtree: true });
+  win.addEventListener('resize', schedule, { passive: true });
+  win.addEventListener('scroll', schedule, { capture: true, passive: true });
+
+  return (img: HTMLImageElement, entry: TrackedOverlay) => {
+    const previous = entries.get(img);
+    entries.set(img, entry);
+    previous?.destroy();
+    resize?.observe(img);
+    return () => {
+      if (entries.get(img) !== entry) return;
+      entries.delete(img);
+      resize?.unobserve(img);
+      if (entries.size) return;
+      if (frame !== null) win.cancelAnimationFrame(frame);
+      resize?.disconnect();
+      removal?.disconnect();
+      win.removeEventListener('resize', schedule);
+      win.removeEventListener('scroll', schedule, true);
+      overlayTrackers.delete(doc);
+    };
+  };
+}
+
+const overlayTrackers = new WeakMap<Document, ReturnType<typeof createOverlayTracker>>();
+
 /**
  * Renders a Shadow-isolated (`SHADOW_HOST_RESET_CSS`) Quiet Paper overlay anchored
  * to `targetImg`, supporting `译文覆盖` / `对比原文` / `关闭` and graceful fallback to a
@@ -385,7 +443,7 @@ export function mountVisionImageOverlay(
   host.style.cssText =
     'position:absolute;z-index:2147483640;pointer-events:none;margin:0;padding:0;border:0;';
 
-  const shadowRoot = host.attachShadow({ mode: 'open' });
+  const shadowRoot = host.attachShadow({ mode: 'closed' });
 
   const styleEl = doc.createElement('style');
   styleEl.textContent = `${SHADOW_HOST_RESET_CSS}\n${OVERLAY_SCOPED_CSS}`;
@@ -399,6 +457,8 @@ export function mountVisionImageOverlay(
   // Toolbar: 译文覆盖 / 对比原文 / 关闭
   const toolbar = doc.createElement('div');
   toolbar.className = 'mv-toolbar';
+  toolbar.setAttribute('role', 'group');
+  toolbar.setAttribute('aria-label', lang === 'en' ? 'Image translation' : '图片翻译');
 
   const brandSpan = doc.createElement('span');
   brandSpan.className = 'mv-brand';
@@ -409,14 +469,12 @@ export function mountVisionImageOverlay(
   btnOverlay.type = 'button';
   btnOverlay.className = 'mv-btn';
   btnOverlay.setAttribute('data-role', 'mode-overlay');
-  btnOverlay.setAttribute('data-active', 'true');
   btnOverlay.textContent = lang === 'en' ? 'Overlay' : '译文覆盖';
 
   const btnCompare = doc.createElement('button');
   btnCompare.type = 'button';
   btnCompare.className = 'mv-btn';
   btnCompare.setAttribute('data-role', 'mode-compare');
-  btnCompare.setAttribute('data-active', 'false');
   btnCompare.textContent = lang === 'en' ? 'Compare' : '对比原文';
 
   const btnClose = doc.createElement('button');
@@ -424,21 +482,29 @@ export function mountVisionImageOverlay(
   btnClose.className = 'mv-btn';
   btnClose.setAttribute('data-role', 'close');
   btnClose.textContent = lang === 'en' ? 'Close' : '关闭';
+  btnClose.setAttribute('aria-label', lang === 'en' ? 'Close image translation' : '关闭图片翻译');
 
+  let destroyed = false;
+  const isAttached = () => !destroyed && host.isConnected && targetImg.isConnected &&
+    host.ownerDocument === doc && targetImg.ownerDocument === doc;
   const setMode = (next: ImageOverlayViewMode) => {
+    if (destroyed) return;
     currentMode = next;
     root.setAttribute('data-mode', next);
     btnOverlay.setAttribute('data-active', next === 'overlay' ? 'true' : 'false');
     btnCompare.setAttribute('data-active', next === 'compare' ? 'true' : 'false');
+    btnOverlay.setAttribute('aria-pressed', String(next === 'overlay'));
+    btnCompare.setAttribute('aria-pressed', String(next === 'compare'));
   };
+  setMode(currentMode);
 
-  btnOverlay.addEventListener('click', (e) => {
+  toolbar.addEventListener('click', (e) => {
+    // Local display actions only. Legacy DOM emulators omit isTrusted.
+    if (e.isTrusted === false || !isAttached() || toolbar.getRootNode() !== shadowRoot) return;
     e.stopPropagation();
-    setMode('overlay');
-  });
-  btnCompare.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setMode('compare');
+    if (e.target === btnOverlay) setMode('overlay');
+    if (e.target === btnCompare) setMode('compare');
+    if (e.target === btnClose) destroy();
   });
 
   toolbar.append(btnOverlay, btnCompare, btnClose);
@@ -481,13 +547,14 @@ export function mountVisionImageOverlay(
   doc.body.appendChild(host);
 
   const win = doc.defaultView || window;
-  let destroyed = false;
-  let resizeObserver: ResizeObserver | null = null;
-  let removalObserver: MutationObserver | null = null;
+  let unregister: (() => void) | undefined;
+  let lastTop: number | undefined;
+  let lastLeft: number | undefined;
+  let lastWidth: number | undefined;
+  let lastHeight: number | undefined;
 
-  const updatePosition = () => {
-    if (destroyed) return;
-    if (!targetImg.isConnected) {
+  const measure = () => {
+    if (!isAttached()) {
       destroy();
       return;
     }
@@ -496,40 +563,46 @@ export function mountVisionImageOverlay(
     const width = rect.width || targetImg.width || targetImg.naturalWidth || 320;
     const height = rect.height || targetImg.height || targetImg.naturalHeight || 240;
 
-    const topPx = `${Math.round(rect.top + (win.scrollY || 0))}px`;
-    const leftPx = `${Math.round(rect.left + (win.scrollX || 0))}px`;
-    const widthPx = `${Math.round(width)}px`;
-    const heightPx = `${Math.round(height)}px`;
-
-    host.style.setProperty('--margin-overlay-top', topPx);
-    host.style.setProperty('--margin-overlay-left', leftPx);
-    host.style.setProperty('--margin-overlay-w', widthPx);
-    host.style.setProperty('--margin-overlay-h', heightPx);
-    host.style.setProperty('top', topPx, 'important');
-    host.style.setProperty('left', leftPx, 'important');
-    host.style.setProperty('width', widthPx, 'important');
-    host.style.setProperty('height', heightPx, 'important');
-
-    for (const item of regionNodes) {
-      const px = scaleVisionBoxToPixels(item.region.box, width, height);
-      item.el.style.top = `${px.top}px`;
-      item.el.style.left = `${px.left}px`;
-      item.el.style.width = `${px.width}px`;
-      item.el.style.height = `${px.height}px`;
-    }
+    const top = Math.round(rect.top + (win.scrollY || 0));
+    const left = Math.round(rect.left + (win.scrollX || 0));
+    const moved = top !== lastTop || left !== lastLeft;
+    const resized = width !== lastWidth || height !== lastHeight;
+    if (!moved && !resized) return;
+    return () => {
+      if (destroyed) return;
+      if (moved) {
+        lastTop = top;
+        lastLeft = left;
+        host.style.setProperty('--margin-overlay-top', `${top}px`);
+        host.style.setProperty('--margin-overlay-left', `${left}px`);
+        host.style.setProperty('top', `${top}px`, 'important');
+        host.style.setProperty('left', `${left}px`, 'important');
+      }
+      if (!resized) return;
+      lastWidth = width;
+      lastHeight = height;
+      const widthPx = `${Math.round(width)}px`;
+      const heightPx = `${Math.round(height)}px`;
+      host.style.setProperty('--margin-overlay-w', widthPx);
+      host.style.setProperty('--margin-overlay-h', heightPx);
+      host.style.setProperty('width', widthPx, 'important');
+      host.style.setProperty('height', heightPx, 'important');
+      for (const item of regionNodes) {
+        const px = scaleVisionBoxToPixels(item.region.box, width, height);
+        item.el.style.top = `${px.top}px`;
+        item.el.style.left = `${px.left}px`;
+        item.el.style.width = `${px.width}px`;
+        item.el.style.height = `${px.height}px`;
+      }
+    };
   };
 
-  const onViewportChange = () => updatePosition();
+  const updatePosition = () => measure()?.();
 
   function destroy() {
     if (destroyed) return;
     destroyed = true;
-    win.removeEventListener('resize', onViewportChange);
-    win.removeEventListener('scroll', onViewportChange, true);
-    resizeObserver?.disconnect();
-    resizeObserver = null;
-    removalObserver?.disconnect();
-    removalObserver = null;
+    unregister?.();
     host.remove();
     onClose?.();
   }
@@ -537,31 +610,13 @@ export function mountVisionImageOverlay(
   updatePosition();
 
   if (!destroyed) {
-    win.addEventListener('resize', onViewportChange, { passive: true });
-    win.addEventListener('scroll', onViewportChange, {
-      capture: true,
-      passive: true,
-    });
-
-    if (typeof ResizeObserver !== 'undefined') {
-      resizeObserver = new ResizeObserver(() => updatePosition());
-      resizeObserver.observe(targetImg);
+    let track = overlayTrackers.get(doc);
+    if (!track) {
+      track = createOverlayTracker(doc);
+      overlayTrackers.set(doc, track);
     }
-
-    if (typeof MutationObserver !== 'undefined' && doc.body) {
-      removalObserver = new MutationObserver(() => {
-        if (!targetImg.isConnected) {
-          destroy();
-        }
-      });
-      removalObserver.observe(doc.body, { childList: true, subtree: true });
-    }
+    unregister = track(targetImg, { isAttached, measure, destroy });
   }
-
-  btnClose.addEventListener('click', (e) => {
-    e.stopPropagation();
-    destroy();
-  });
 
   return {
     host,

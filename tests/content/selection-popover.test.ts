@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultMarginConfig } from '@shared/constants';
 import {
   getMarginConfig,
@@ -15,6 +15,12 @@ import {
   SELECTION_POPOVER_CSS,
   SelectionPopover,
 } from '../../src/content/selection-popover';
+
+// happy-dom lacks browser-generated input. Mark only the user gestures under test.
+function dispatchTrusted(target: EventTarget, event: Event = new MouseEvent('click', { bubbles: true })) {
+  Object.defineProperty(event, 'isTrusted', { value: true });
+  target.dispatchEvent(event);
+}
 
 function mockSelectionDiag(): DiagnosticSnapshot {
   return {
@@ -61,6 +67,79 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     expect(SELECTION_POPOVER_CSS).not.toMatch(/\d(?:\.\d+)?rem\b/);
   });
 
+  it('rejects forged selections, stale triggers, clipboard and glossary actions in a closed root', async () => {
+    const config = createDefaultMarginConfig();
+    config.selection.enabled = true;
+    config.selection.triggerMode = 'instant';
+    const transport = vi.fn(async (req: TranslateBatchRequest): Promise<TranslateBatchResponse> => ({
+      ok: true, requestId: req.requestId, providerId: 'google-free', model: 'gtx',
+      items: [{ id: 1, trans: '译文' }], diagnostic: mockSelectionDiag(),
+    }));
+    const clipboardWrite = vi.fn(async () => {});
+    const popover = new SelectionPopover({ config, transport, clipboardWrite });
+    popover.mount();
+    try {
+      const text = document.createElement('p');
+      text.textContent = 'Untrusted selection';
+      document.body.append(text);
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      window.getSelection()!.addRange(range);
+      text.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+      expect(popover.state).toBe('closed');
+      expect(transport).not.toHaveBeenCalled();
+
+      config.selection.triggerMode = 'dot';
+      dispatchTrusted(text, new PointerEvent('pointerup', { bubbles: true }));
+      const stale = popover.getShadowRoot()!;
+      expect(stale.host.shadowRoot).toBeNull();
+      stale.host.remove();
+      popover.presentForSelection('CurrentTerm', { x: 4, y: 4 });
+      document.body.append(stale.host);
+      stale.host.removeAttribute('hidden');
+      stale.querySelector<HTMLElement>('.trigger-dot')!.style.display = 'inline-flex';
+      dispatchTrusted(stale.querySelector('.trigger-dot')!);
+      const root = popover.getShadowRoot()!;
+      const dot = root.querySelector<HTMLButtonElement>('.trigger-dot')!;
+      dot.click();
+      expect(transport).not.toHaveBeenCalled();
+      dispatchTrusted(dot);
+      await Promise.resolve();
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(popover.currentTranslation).toBe('译文');
+      const action = (name: string) =>
+        root.querySelector<HTMLButtonElement>(`[data-action="${name}"]`)!;
+      action('copy').click();
+      expect(clipboardWrite).not.toHaveBeenCalled();
+      const collect = action('collect-glossary');
+      collect.click();
+      expect(collect.getAttribute('aria-expanded')).toBe('false');
+      dispatchTrusted(collect);
+      const input = root.querySelector('input')!;
+      expect(input.getAttribute('aria-label')).toBeTruthy();
+      expect(action('close').getAttribute('aria-label')).toBeTruthy();
+      expect(SELECTION_POPOVER_CSS).toContain('.glossary-save-btn:focus-visible');
+      const save = vi.spyOn(popover, 'saveGlossaryEntry');
+      action('glossary-save').click();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      dispatchTrusted(input, new KeyboardEvent('keydown', { key: 'Enter', isComposing: true }));
+      expect(save).not.toHaveBeenCalled();
+      dispatchTrusted(input, new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(save).toHaveBeenCalledOnce();
+      await expect(save.mock.results[0].value).resolves.toBe(true);
+      expect((await getMarginConfig()).glossary).toContainEqual(
+        expect.objectContaining({ k: 'CurrentTerm', v: '译文' }),
+      );
+      input.focus();
+      dispatchTrusted(input, new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, composed: true }));
+      expect(popover.state).toBe('card');
+      expect(collect.getAttribute('aria-expanded')).toBe('false');
+      expect(root.activeElement).toBe(collect);
+    } finally {
+      popover.destroy();
+    }
+  });
+
   it('supports off, icon, dot, and instant trigger modes, Pin toggle, Copy button, and NEVER closes on window.blur', async () => {
     const config = createDefaultMarginConfig();
     config.selection.enabled = true;
@@ -97,7 +176,7 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     expect(dotBtn.style.display).toBe('none');
 
     // Click icon -> opens card and translates
-    iconBtn.click();
+    dispatchTrusted(iconBtn);
     await new Promise((r) => setTimeout(r, 10));
     expect(popover.state).toBe('card');
     expect(popover.currentTranslation).toBe(
@@ -105,14 +184,14 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     );
 
     // 2. Dispatching `window.blur` MUST NOT close the popover!
-    window.dispatchEvent(new Event('blur'));
+    dispatchTrusted(window, new Event('blur'));
     expect(popover.state).toBe('card');
 
     // 3. Copy button copies translation to clipboard
     const copyBtn = shadow.querySelector(
       '[data-action="copy"]',
     ) as HTMLButtonElement;
-    copyBtn.click();
+    dispatchTrusted(copyBtn);
     await new Promise((r) => setTimeout(r, 10));
     expect(copiedClipboard).toBe('精选译文：Quiet editorial typography');
     expect(copyBtn.getAttribute('data-copied')).toBe('true');
@@ -121,17 +200,17 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     const pinBtn = shadow.querySelector(
       '[data-action="pin"]',
     ) as HTMLButtonElement;
-    pinBtn.click();
+    dispatchTrusted(pinBtn);
     expect(popover.isPinned).toBe(true);
 
-    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    dispatchTrusted(document.body, new PointerEvent('pointerdown', { bubbles: true }));
+    dispatchTrusted(window, new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(popover.state).toBe('card');
 
     // Unpin -> outside pointerdown closes cleanly
-    pinBtn.click();
+    dispatchTrusted(pinBtn);
     expect(popover.isPinned).toBe(false);
-    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    dispatchTrusted(document.body, new PointerEvent('pointerdown', { bubbles: true }));
     expect(popover.state).toBe('closed');
 
     // 5. `dot` mode & `instant` mode & `off` mode
@@ -185,13 +264,13 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     document.body.appendChild(link);
 
     // A) Normal click with collapsed selection -> NOT prevented
-    link.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
-    link.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+    dispatchTrusted(link, new PointerEvent('pointerdown', { bubbles: true }));
+    dispatchTrusted(link, new PointerEvent('pointerup', { bubbles: true }));
     const normalClick = new MouseEvent('click', {
       bubbles: true,
       cancelable: true,
     });
-    link.dispatchEvent(normalClick);
+    dispatchTrusted(link, normalClick);
     expect(normalClick.defaultPrevented).toBe(false);
 
     // B) Drag-selecting text inside `<a href>` -> opens trigger AND prevents synthetic click navigation!
@@ -201,11 +280,11 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     sel.removeAllRanges();
     sel.addRange(range);
 
-    link.dispatchEvent(
+    dispatchTrusted(link,
       new PointerEvent('pointerdown', { bubbles: true, clientX: 20, clientY: 20 }),
     );
     fakeNow += 80;
-    link.dispatchEvent(
+    dispatchTrusted(link,
       new PointerEvent('pointerup', { bubbles: true, clientX: 160, clientY: 20 }),
     );
 
@@ -216,7 +295,7 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
       bubbles: true,
       cancelable: true,
     });
-    link.dispatchEvent(postSelectClick);
+    dispatchTrusted(link, postSelectClick);
     expect(postSelectClick.defaultPrevented).toBe(true);
 
     popover.destroy();
@@ -248,7 +327,7 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     const card = shadow.querySelector('[data-part="card"]') as HTMLElement;
 
     // 1. Drag and release via window `pointerup`
-    header.dispatchEvent(
+    dispatchTrusted(header,
       new PointerEvent('pointerdown', {
         bubbles: true,
         cancelable: true,
@@ -258,16 +337,16 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     );
     expect(popover.isDragging).toBe(true);
 
-    window.dispatchEvent(
+    dispatchTrusted(window,
       new PointerEvent('pointermove', { clientX: 160, clientY: 130 }),
     );
     expect(parseFloat(card.style.left)).toBeGreaterThan(50);
 
-    window.dispatchEvent(new PointerEvent('pointerup'));
+    dispatchTrusted(window, new PointerEvent('pointerup'));
     expect(popover.isDragging).toBe(false);
 
     // 2. Drag and release via window `pointercancel`
-    header.dispatchEvent(
+    dispatchTrusted(header,
       new PointerEvent('pointerdown', {
         bubbles: true,
         cancelable: true,
@@ -277,7 +356,7 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     );
     expect(popover.isDragging).toBe(true);
 
-    window.dispatchEvent(new PointerEvent('pointercancel'));
+    dispatchTrusted(window, new PointerEvent('pointercancel'));
     expect(popover.isDragging).toBe(false);
 
     // 3. Auto-hide floating Margin popovers when document.fullscreenElement is active
@@ -375,15 +454,15 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     expect(editorRow.hidden).toBe(true);
 
     // 2. Click `+ 存术语` -> opens compact editor pre-filled with current translation, save Mapped entry
-    collectBtn.click();
+    dispatchTrusted(collectBtn);
     expect(editorRow.hidden).toBe(false);
     expect(sourceLabel.textContent).toBe('Context Window');
     expect(targetInput.value).toBe('上下文窗口');
     expect(keepOrigBtn.getAttribute('aria-pressed')).toBe('false');
 
     targetInput.value = '上下文视窗';
-    targetInput.dispatchEvent(new Event('input', { bubbles: true }));
-    saveBtn.click();
+    dispatchTrusted(targetInput, new Event('input', { bubbles: true }));
+    dispatchTrusted(saveBtn);
     await new Promise((r) => setTimeout(r, 15));
 
     expect(statusEl.textContent).toBe('已存入术语库 ✓');
@@ -405,12 +484,12 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     popover.presentForSelection('context window', { x: 100, y: 120 });
     await new Promise((r) => setTimeout(r, 15));
 
-    collectBtn.click();
-    keepOrigBtn.click();
+    dispatchTrusted(collectBtn);
+    dispatchTrusted(keepOrigBtn);
     expect(targetInput.value).toBe('');
     expect(keepOrigBtn.getAttribute('aria-pressed')).toBe('true');
 
-    saveBtn.click();
+    dispatchTrusted(saveBtn);
     await new Promise((r) => setTimeout(r, 15));
 
     const afterKeepOrig = await getMarginConfig();

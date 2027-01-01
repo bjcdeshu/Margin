@@ -13,6 +13,7 @@ import type {
 import {
   FieldRow,
   Icon,
+  navigateGroup,
   Kbd,
   SegmentedControl,
   SettingGroup,
@@ -97,10 +98,11 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
   const tintLabel = en ? 'Native language tint' : '母语字幕色调';
 
   const renderScalePresets = (current: number, apply: (preset: number) => void, label: string) => (
-    <div class="mp-segmented mp-scale-presets" role="radiogroup" aria-label={label}>
-      {SUBTITLE_SCALE_PRESETS.map((preset) => (
+    <div class="mp-segmented mp-scale-presets" role="radiogroup" aria-label={label} onKeyDown={navigateGroup}>
+      {SUBTITLE_SCALE_PRESETS.map((preset, index) => (
         <button
           key={preset}
+          tabIndex={index === Math.max(0, SUBTITLE_SCALE_PRESETS.findIndex((n) => n === current)) ? 0 : -1}
           type="button"
           role="radio"
           class="mp-segmented-btn mp-tnum"
@@ -568,9 +570,10 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
             />
           </FieldRow>
 
-          <FieldRow label={en ? 'Triple-Space Window (ms)' : '三击空格识别时间窗 (毫秒)'}>
+          <FieldRow htmlFor="input-space-window" label={en ? 'Triple-Space Window (ms)' : '三击空格识别时间窗 (毫秒)'}>
             <span class="mp-num-field">
               <input
+                id="input-space-window"
                 type="number"
                 class="mp-input mp-input--mono mp-input--num"
                 min={250}
@@ -591,6 +594,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
 
         <SettingGroup label={en ? 'Languages' : '语言'}>
           <FieldRow
+            htmlFor="input-target"
             label={en ? 'Primary Input Target Language' : '输入译文目标语言'}
             hint={
               en
@@ -600,6 +604,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
           >
             <select
               class="mp-select"
+              id="input-target"
               value={draft.input.targetLang}
               onChange={(e) => {
                 const val = (e.currentTarget as HTMLSelectElement).value;
@@ -617,6 +622,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
           </FieldRow>
 
           <FieldRow
+            htmlFor="input-fallback"
             label={en ? 'Fallback Target Language' : '反向回译目标语言'}
             hint={
               en
@@ -626,6 +632,7 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
           >
             <select
               class="mp-select"
+              id="input-fallback"
               value={draft.input.fallbackTargetLang}
               onChange={(e) => {
                 const val = (e.currentTarget as HTMLSelectElement).value;
@@ -724,9 +731,10 @@ export function ScenesRulesTab({ draft, onMutate }: ScenesRulesTabProps) {
             />
           </FieldRow>
 
-          <FieldRow label={en ? 'Hover Intent Delay (ms)' : '悬停防抖延迟 (毫秒)'}>
+          <FieldRow htmlFor="hover-delay" label={en ? 'Hover Intent Delay (ms)' : '悬停防抖延迟 (毫秒)'}>
             <span class="mp-num-field">
               <input
+                id="hover-delay"
                 type="number"
                 class="mp-input mp-input--mono mp-input--num"
                 min={0}

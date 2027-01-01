@@ -497,7 +497,7 @@
 }
 
 .mp-provider-item:focus-visible {
-  outline: none;
+  outline-offset: -2px;
   box-shadow: var(--ring);
 }
 

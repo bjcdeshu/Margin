@@ -277,6 +277,18 @@ export function isStaleYoutubeTranscript(track: Partial<YoutubeCaptionTrackRecor
   return isProvisionalYoutubeTrack(track) && track.transcriptSchemaVersion !== TRANSCRIPT_SCHEMA_VERSION;
 }
 
+export function isYoutubePlaybackPath(path: string): boolean {
+  return path === '/watch' || /^\/(?:live|shorts|embed)\//.test(path);
+}
+
+// YouTube keeps the previous watch tree (including its video-id) on browse pages.
+// Only an active detached player should extend the old playback session there.
+export function hasDetachedYoutubePlayback(win: Window, doc: Document): boolean {
+  const pip = win.documentPictureInPicture?.window;
+  return Boolean((pip && !pip.closed) || doc.pictureInPictureElement ||
+    doc.querySelector('.ytp-player-minimized, ytd-app[miniplayer-is-active], ytd-miniplayer[active], ytd-miniplayer:not([hidden]) #movie_player'));
+}
+
 export function extractYoutubeVideoId(urlLike: string): string {
   if (!urlLike) return '';
   try {

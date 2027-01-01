@@ -271,6 +271,7 @@ export function GeneralTab({ draft, onMutate }: GeneralTabProps) {
                     class="mp-input mp-input--mono"
                     style={{ flex: 1 }}
                     placeholder="https://arxiv.org/*"
+                    aria-label={lang === 'en' ? `URL pattern ${idx + 1}` : `网址规则 ${idx + 1}`}
                     value={rule.pattern}
                     onInput={(e) => {
                       const val = (e.currentTarget as HTMLInputElement).value;
@@ -283,6 +284,7 @@ export function GeneralTab({ draft, onMutate }: GeneralTabProps) {
                   />
                   <select
                     class="mp-select"
+                    aria-label={lang === 'en' ? `Translation style ${idx + 1}` : `译文样式 ${idx + 1}`}
                     value={rule.theme}
                     onChange={(e) => {
                       const val = (e.currentTarget as HTMLSelectElement).value as TranslationTheme;
@@ -302,7 +304,7 @@ export function GeneralTab({ draft, onMutate }: GeneralTabProps) {
                   <button
                     type="button"
                     class="mp-icon-btn"
-                    aria-label={`Remove theme rule ${idx}`}
+                    aria-label={lang === 'en' ? `Remove theme rule ${idx + 1}` : `移除样式规则 ${idx + 1}`}
                     onClick={() =>
                       onMutate((d) => {
                         d.webpage.themePatterns = d.webpage.themePatterns.filter(
@@ -408,7 +410,7 @@ export function GeneralTab({ draft, onMutate }: GeneralTabProps) {
             >
               <select
                 class="mp-select"
-                aria-label={`${labelForScene(scene, lang)} routing`}
+                  aria-label={`${labelForScene(scene, lang)}${lang === 'en' ? ' routing' : '渠道'}`}
                 data-testid={`scene-select-${scene}`}
                 value={rawValue}
                 onChange={(e) => {

@@ -581,6 +581,7 @@ export class MarginContentController {
       }
 
       if (
+        !ev.isTrusted ||
         !ev.altKey ||
         ev.ctrlKey ||
         ev.metaKey ||
@@ -668,7 +669,8 @@ export class MarginContentController {
       setTimeout(checkUrlChanged, 0);
     };
 
-    if (typeof MutationObserver !== 'undefined' && this.doc.body) {
+    // Navigation API covers page-world pushState/replaceState even in our isolated world.
+    if (!navTarget && typeof MutationObserver !== 'undefined' && this.doc.body) {
       this.urlMutationObserver = new MutationObserver((mutations) => {
         if (!this.mounted) return;
         for (let i = 0; i < mutations.length; i++) {
@@ -691,6 +693,7 @@ export class MarginContentController {
     win.addEventListener('yt-navigate-finish', onUrlChange);
     this.doc.addEventListener('yt-navigate-finish', onUrlChange);
     navTarget?.addEventListener('navigate', onNavigateEvent);
+    navTarget?.addEventListener('currententrychange', checkUrlChanged);
 
     this.cleanupDomListeners = () => {
       win.removeEventListener('keydown', onKeyDown, false);
@@ -699,6 +702,7 @@ export class MarginContentController {
       win.removeEventListener('yt-navigate-finish', onUrlChange);
       this.doc.removeEventListener('yt-navigate-finish', onUrlChange);
       navTarget?.removeEventListener('navigate', onNavigateEvent);
+      navTarget?.removeEventListener('currententrychange', checkUrlChanged);
       this.urlMutationObserver?.disconnect();
       this.urlMutationObserver = null;
     };

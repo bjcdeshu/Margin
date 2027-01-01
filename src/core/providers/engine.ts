@@ -9,6 +9,7 @@ import {
   getPromptCodec,
   protectGlossaryTokens,
   restoreGlossaryTokens,
+  type YamlDecodeOptions,
 } from '@core/prompts';
 import { getModelCapability, recordModelCapability } from '@shared/storage';
 import {
@@ -850,8 +851,13 @@ async function runBatch(
     glossary,
   });
 
+  let yamlDetails = '';
+  const decodeOptions: YamlDecodeOptions = {
+    scene, assistant,
+    onYamlFailure: (summary) => { yamlDetails = `, ${summary}`; },
+  };
   const streamParser = useStream
-    ? codec.createStreamParser(items, { scene, assistant })
+    ? codec.createStreamParser(items, decodeOptions)
     : null;
 
   const execOut = await runSelfHealingAiCompletion({
@@ -958,7 +964,7 @@ async function runBatch(
     }
   } else {
     decodedItems = codec
-      .decode(execOut.content, items, { scene, assistant })
+      .decode(execOut.content, items, decodeOptions)
       .filter((it) => !it.partial)
       .map(restoreItemGlossary);
     if (onItemReady) {
@@ -1004,7 +1010,7 @@ async function runBatch(
       retryable: true,
       attempts: execOut.attempts,
       latencyMs: execOut.latencyMs,
-      rawError: `Failed to parse ${codecId} output from ${provider.protocol} response (chars=${execOut.content.length}, markers=${markers.length > 0 ? markers.join(',') : 'none'})`,
+      rawError: `Failed to parse ${codecId} output from ${provider.protocol} response (chars=${execOut.content.length}, markers=${markers.length > 0 ? markers.join(',') : 'none'}${yamlDetails})`,
       knownSecrets,
     });
 

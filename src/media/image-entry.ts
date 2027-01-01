@@ -42,27 +42,17 @@ function matchesModifier(e: MouseEvent | PointerEvent, key: HoverModifierKey): b
 }
 
 function findMatchingImageOnPage(srcUrl: string): HTMLImageElement | null {
-  const images = Array.from(document.querySelectorAll('img'));
-  const exact = images.find(
-    (img) => img.currentSrc === srcUrl || img.src === srcUrl,
-  );
-  if (exact) return exact;
-
+  // A stale context-menu command must never capture an unrelated image.
   try {
     const normalized = new URL(srcUrl, window.location.href).href;
-    const resolved = images.find(
-      (img) => img.currentSrc === normalized || img.src === normalized,
-    );
-    if (resolved) return resolved;
+    for (const img of document.querySelectorAll('img')) {
+      const src = img.currentSrc || img.src;
+      if (src === srcUrl || src === normalized) return img;
+    }
   } catch {
-    // Ignore malformed URLs
+    return null;
   }
-
-  // Fallback to largest visible image if context-menu was triggered on a wrapper
-  const sorted = images
-    .filter((img) => img.width >= 120 && img.height >= 120)
-    .sort((a, b) => b.width * b.height - a.width * a.height);
-  return sorted[0] ?? null;
+  return null;
 }
 
 function isImageTestEnvironment(): boolean {
@@ -106,7 +96,6 @@ export function initMarginImageTranslator(
   // Clear legacy v2.1.1 cross-world DOM dataset flag if present on `<html>`
   delete document.documentElement.dataset.marginImageReady;
 
-  const isTestEnv = !options?.forceProductionMode && isImageTestEnvironment();
   const hadRuntimeIdAtMount = Boolean(globalThis.chrome?.runtime?.id);
   let destroyed = false;
   let config: MarginConfig = createDefaultMarginConfig();
@@ -148,8 +137,10 @@ export function initMarginImageTranslator(
   // Subtle Shadow-isolated hover action pill for large comic / article images
   let hoverPillHost: HTMLElement | null = null;
   let hoveredImg: HTMLImageElement | null = null;
+  let hoveredSrc = '';
   let pillLabelEl: HTMLButtonElement | null = null;
-  let inFlightImageCount = 0;
+  const pendingImages = new WeakSet<HTMLImageElement>();
+  let busyImg: HTMLImageElement | null = null;
   let hoverHideTimer: ReturnType<typeof setTimeout> | null = null;
 
   const clearHoverHideTimer = () => {
@@ -163,21 +154,22 @@ export function initMarginImageTranslator(
     clearHoverHideTimer();
     hoverHideTimer = setTimeout(() => {
       hoverHideTimer = null;
-      if (inFlightImageCount === 0) {
+      if (hoveredImg && document.activeElement !== hoverPillHost) {
         hideHoverPill();
       }
     }, 160);
   };
 
   const ensureHoverPill = () => {
-    if (hoverPillHost && pillLabelEl) return;
+    if (hoverPillHost?.isConnected && hoverPillHost.ownerDocument === document && pillLabelEl) return;
+    hoverPillHost?.remove();
     hoverPillHost = document.createElement('div');
     hoverPillHost.setAttribute(`${BRAND.domAttrPrefix}-injected`, 'image-hover-pill');
     hoverPillHost.setAttribute('data-margin-host', 'image-hover-pill');
     hoverPillHost.hidden = true;
     hoverPillHost.style.cssText =
       'position:absolute !important;z-index:2147483639 !important;display:none;margin:0 !important;padding:0 !important;border:0 !important;';
-    const shadow = hoverPillHost.attachShadow({ mode: 'open' });
+    const shadow = hoverPillHost.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');
     style.textContent = `${SHADOW_HOST_RESET_CSS}
       :host {
@@ -214,25 +206,42 @@ export function initMarginImageTranslator(
         color: var(--action-solid-ink);
         border-color: var(--action-solid);
       }
+      .pill:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: 2px;
+      }
     `;
     pillLabelEl = document.createElement('button');
     pillLabelEl.type = 'button';
     pillLabelEl.className = 'pill';
     pillLabelEl.hidden = true;
-    pillLabelEl.addEventListener('pointerenter', () => {
-      clearHoverHideTimer();
+    pillLabelEl.addEventListener('pointerenter', (ev) => {
+      if (ev.isTrusted && ev.currentTarget === pillLabelEl) clearHoverHideTimer();
     });
-    pillLabelEl.addEventListener('pointerleave', () => {
-      scheduleHoverPillHide();
+    pillLabelEl.addEventListener('pointerleave', (ev) => {
+      if (ev.isTrusted && ev.currentTarget === pillLabelEl && shadow.activeElement !== pillLabelEl) {
+        scheduleHoverPillHide();
+      }
+    });
+    pillLabelEl.addEventListener('focus', (ev) => {
+      if (ev.currentTarget === pillLabelEl) clearHoverHideTimer();
+    });
+    pillLabelEl.addEventListener('blur', (ev) => {
+      if (ev.currentTarget === pillLabelEl && hoveredImg) scheduleHoverPillHide();
     });
     pillLabelEl.addEventListener('click', (ev) => {
+      if (
+        !ev.isTrusted || destroyed || !pillLabelEl || ev.currentTarget !== pillLabelEl ||
+        pillLabelEl.disabled || pillLabelEl.hidden || pillLabelEl.getRootNode() !== shadow ||
+        shadow.host !== hoverPillHost || !hoverPillHost.isConnected || hoverPillHost.hidden ||
+        hoverPillHost.ownerDocument !== document || !hoveredImg
+      ) return;
       ev.preventDefault();
       ev.stopPropagation();
-      if (hoveredImg) {
-        const target = hoveredImg;
-        hideHoverPill();
-        void translateTargetImage(target, target.currentSrc || target.src);
-      }
+      const target = hoveredImg;
+      const src = hoveredSrc;
+      hideHoverPill();
+      void configReady.then(() => translateTargetImage(target, src));
     });
     shadow.append(style, pillLabelEl);
     document.body.appendChild(hoverPillHost);
@@ -252,11 +261,16 @@ export function initMarginImageTranslator(
     hoverPillHost.hidden = false;
     hoverPillHost.style.display = 'block';
     pillLabelEl.hidden = false;
+    pillLabelEl.disabled = !hoveredImg;
+    pillLabelEl.setAttribute('aria-label', label);
     pillLabelEl.textContent = label;
   };
 
   const hideHoverPill = () => {
     clearHoverHideTimer();
+    hoveredImg = null;
+    hoveredSrc = '';
+    busyImg = null;
     if (pillLabelEl) {
       pillLabelEl.hidden = true;
     }
@@ -267,43 +281,34 @@ export function initMarginImageTranslator(
   };
 
   const translateTargetImage = async (
-    targetImg: HTMLImageElement | null,
+    targetImg: HTMLImageElement,
     srcUrl: string,
   ) => {
-    if (destroyed || !isCurrentPageAllowed()) return;
+    const isValidTarget = () =>
+      !destroyed && isExtensionContextValid(hadRuntimeIdAtMount) && isCurrentPageAllowed() &&
+      targetImg.isConnected && targetImg.ownerDocument === document &&
+      (targetImg.currentSrc || targetImg.src) === srcUrl;
+    if (!srcUrl || !isValidTarget()) return;
+    const reqGen = (imageRequestSeq.get(targetImg) ?? 0) + 1;
+    imageRequestSeq.set(targetImg, reqGen);
+    activeOverlays.get(targetImg)?.destroy();
 
-    const expectedImgSrc = targetImg
-      ? targetImg.currentSrc || targetImg.src || srcUrl
-      : srcUrl;
-    const reqGen = targetImg
-      ? (imageRequestSeq.get(targetImg) ?? 0) + 1
-      : 0;
-
-    if (targetImg) {
-      imageRequestSeq.set(targetImg, reqGen);
-      const existing = activeOverlays.get(targetImg);
-      existing?.destroy();
-      activeOverlays.delete(targetImg);
-    }
-
-    inFlightImageCount += 1;
-    if (targetImg) {
+    pendingImages.add(targetImg);
+    hideHoverPill();
+    busyImg = targetImg;
+    try {
       const rect = targetImg.getBoundingClientRect();
       showHoverPillAt(
         rect.top + window.scrollY + 8,
         Math.max(8, rect.right + window.scrollX - 118),
         config.interfaceLang === 'en' ? 'Margin · Translating…' : 'Margin · 识图中…',
       );
-    }
-
-    try {
       const captured = await captureImageDataUrl({
         img: targetImg,
         srcUrl,
         pageUrl: window.location.href,
       });
-      if (destroyed || !isCurrentPageAllowed()) return;
-      if (targetImg && imageRequestSeq.get(targetImg) !== reqGen) return;
+      if (!isValidTarget() || imageRequestSeq.get(targetImg) !== reqGen) return;
 
       const res = await requestImageTranslation({
         requestId: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -313,48 +318,25 @@ export function initMarginImageTranslator(
         pageUrl: window.location.href,
       });
 
-      if (destroyed || !res.ok || !isCurrentPageAllowed()) return;
-
-      if (targetImg) {
-        if (
-          imageRequestSeq.get(targetImg) !== reqGen ||
-          !targetImg.isConnected
-        ) {
-          return;
-        }
-        const latestImgSrc = targetImg.currentSrc || targetImg.src || srcUrl;
-        if (
-          expectedImgSrc &&
-          latestImgSrc &&
-          latestImgSrc !== expectedImgSrc
-        ) {
-          return;
-        }
-
-        const prevOverlay = activeOverlays.get(targetImg);
-        prevOverlay?.destroy();
-        activeOverlays.delete(targetImg);
-
-        let controller!: MountedImageOverlayController;
-        controller = mountVisionImageOverlay({
-          targetImg,
-          response: res,
-          uiColorMode: config.uiColorMode,
-          interfaceLang: config.interfaceLang,
-          onClose: () => {
-            if (activeOverlays.get(targetImg) === controller) {
-              activeOverlays.delete(targetImg);
-            }
-          },
-        });
-        activeOverlays.set(targetImg, controller);
-      }
+      if (!res.ok || !isValidTarget() || imageRequestSeq.get(targetImg) !== reqGen) return;
+      const controller = mountVisionImageOverlay({
+        targetImg,
+        response: res,
+        uiColorMode: config.uiColorMode,
+        interfaceLang: config.interfaceLang,
+        onClose: () => {
+          if (activeOverlays.get(targetImg) === controller) {
+            activeOverlays.delete(targetImg);
+          }
+        },
+      });
+      activeOverlays.set(targetImg, controller);
     } catch {
       // Ignore failed capture/translation
     } finally {
-      inFlightImageCount = Math.max(0, inFlightImageCount - 1);
-      if (inFlightImageCount === 0) {
-        hideHoverPill();
+      if (imageRequestSeq.get(targetImg) === reqGen) {
+        pendingImages.delete(targetImg);
+        if (busyImg === targetImg) hideHoverPill();
       }
     }
   };
@@ -364,12 +346,7 @@ export function initMarginImageTranslator(
       destroyImageTranslator();
       return;
     }
-    if (
-      isUnsupportedBrowserUrl(window.location.href) ||
-      matchesAnyUrlGlob(window.location.href, config.urlRules.excludeMatches)
-    ) {
-      return;
-    }
+    if (!e.isTrusted || !isCurrentPageAllowed()) return;
     const target = e.target;
     if (
       hoverPillHost &&
@@ -381,12 +358,7 @@ export function initMarginImageTranslator(
     }
     if (!(target instanceof HTMLImageElement)) return;
     if (target.closest(`[${BRAND.domAttrPrefix}-injected]`)) return;
-    if (activeOverlays.has(target)) return;
-
-    const rect = target.getBoundingClientRect();
-    if (rect.width < MIN_HOVER_IMG_WIDTH || rect.height < MIN_HOVER_IMG_HEIGHT) {
-      return;
-    }
+    if (activeOverlays.has(target) || pendingImages.has(target)) return;
 
     const modifierHeld =
       config.hover.modifierKey !== 'none' &&
@@ -397,7 +369,13 @@ export function initMarginImageTranslator(
 
     if (!allowHoverPill) return;
 
+    const rect = target.getBoundingClientRect();
+    if (rect.width < MIN_HOVER_IMG_WIDTH || rect.height < MIN_HOVER_IMG_HEIGHT) {
+      return;
+    }
+    busyImg = null;
     hoveredImg = target;
+    hoveredSrc = target.currentSrc || target.src;
     showHoverPillAt(
       rect.top + window.scrollY + 8,
       Math.max(8, rect.right + window.scrollX - 126),
@@ -410,7 +388,7 @@ export function initMarginImageTranslator(
       destroyImageTranslator();
       return;
     }
-    if (!hoveredImg || inFlightImageCount > 0) return;
+    if (!e.isTrusted || !hoveredImg) return;
     if (e.target === hoveredImg) {
       scheduleHoverPillHide();
     }
@@ -426,38 +404,15 @@ export function initMarginImageTranslator(
       return;
     }
     const runtimeId = globalThis.chrome?.runtime?.id;
-    if (runtimeId) {
-      if (!isTestEnv) {
-        if (sender?.id !== runtimeId) return;
-      } else if (sender?.id && sender.id !== runtimeId) {
-        return;
-      }
-    }
+    if (!runtimeId || sender?.id !== runtimeId) return;
 
     const msg = raw as TabCommandMessage;
-    if (msg && msg.type === 'margin:cmd:translate-context-image' && msg.srcUrl) {
+    if (msg?.type === 'margin:cmd:translate-context-image' && typeof msg.srcUrl === 'string' && msg.srcUrl) {
       const requestedSrc = msg.srcUrl;
       void configReady.then(() => {
         if (destroyed || !isCurrentPageAllowed()) return;
         const img = findMatchingImageOnPage(requestedSrc);
-        void translateTargetImage(img, requestedSrc);
-      });
-    }
-  };
-
-  const onWindowTranslateCmd = (ev: Event) => {
-    if (destroyed || !isTestEnv) return;
-    if (!isExtensionContextValid(hadRuntimeIdAtMount)) {
-      destroyImageTranslator();
-      return;
-    }
-    const detail = (ev as CustomEvent<{ srcUrl?: string }>).detail;
-    const requestedSrc = detail?.srcUrl;
-    if (requestedSrc) {
-      void configReady.then(() => {
-        if (destroyed || !isCurrentPageAllowed()) return;
-        const img = findMatchingImageOnPage(requestedSrc);
-        void translateTargetImage(img, requestedSrc);
+        if (img) void translateTargetImage(img, img.currentSrc || img.src);
       });
     }
   };
@@ -467,12 +422,6 @@ export function initMarginImageTranslator(
     destroyed = true;
     document.removeEventListener('pointerover', onPointerOver);
     document.removeEventListener('pointerout', onPointerOut);
-    if (isTestEnv) {
-      window.removeEventListener(
-        'margin:cmd:translate-context-image',
-        onWindowTranslateCmd,
-      );
-    }
     try {
       unsubscribeConfig?.();
     } catch {
@@ -485,11 +434,10 @@ export function initMarginImageTranslator(
       // Ignore runtime message cleanup errors when extension context is invalidated
     }
     clearAllActiveOverlays();
-    clearHoverHideTimer();
+    hideHoverPill();
     hoverPillHost?.remove();
     hoverPillHost = null;
     pillLabelEl = null;
-    hoveredImg = null;
     delete globalBag[bootKey];
     delete globalBag[cleanupKey];
   }
@@ -505,14 +453,6 @@ export function initMarginImageTranslator(
     globalThis.chrome?.runtime?.onMessage
   ) {
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
-  }
-
-  // Listen for custom DOM event dispatch strictly in test environments only
-  if (isTestEnv) {
-    window.addEventListener(
-      'margin:cmd:translate-context-image',
-      onWindowTranslateCmd,
-    );
   }
 
   return destroyImageTranslator;

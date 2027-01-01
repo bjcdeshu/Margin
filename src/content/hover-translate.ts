@@ -77,6 +77,7 @@ export class HoverTranslator {
         this.destroy();
         return;
       }
+      if (!ev.isTrusted || !this.config.hover.enabled) return;
       this.hoveredTarget = ev.target;
       this.modifierState = {
         ctrlKey: ev.ctrlKey,
@@ -84,6 +85,12 @@ export class HoverTranslator {
         shiftKey: ev.shiftKey,
         metaKey: ev.metaKey,
       };
+      if (this.comboTainted || !matchesHoverModifier(this.config.hover.modifierKey, ev)) {
+        this.clearHoverTimer();
+        this.currentBlock = null;
+        this.dwellTriggeredBlock = null;
+        return;
+      }
       const nextBlock = findClosestParagraphBlock(ev.target as Node | null);
       if (nextBlock !== this.currentBlock) {
         this.currentBlock = nextBlock;
@@ -99,6 +106,7 @@ export class HoverTranslator {
     };
 
     const onKeyDown = (ev: KeyboardEvent) => {
+      if (!ev.isTrusted || !this.config.hover.enabled) return;
       if (!isExtensionContextValid(this.hadRuntimeIdAtMount)) {
         this.destroy();
         return;
@@ -124,6 +132,7 @@ export class HoverTranslator {
     };
 
     const onKeyUp = (ev: KeyboardEvent) => {
+      if (!ev.isTrusted) return;
       if (!isExtensionContextValid(this.hadRuntimeIdAtMount)) {
         this.destroy();
         return;
@@ -191,7 +200,7 @@ export class HoverTranslator {
 
     if (!this.config.hover.enabled) return;
     if (this.isUrlExcluded?.()) return;
-    if (this.comboTainted) return;
+    if (this.comboTainted || !matchesHoverModifier(this.config.hover.modifierKey, this.modifierState)) return;
 
     const block =
       this.currentBlock ??
@@ -200,10 +209,6 @@ export class HoverTranslator {
 
     if (!block || !block.isConnected) return;
     if (this.dwellTriggeredBlock === block) return;
-    if (!matchesHoverModifier(this.config.hover.modifierKey, this.modifierState)) {
-      return;
-    }
-
     const delayMs = Math.max(40, this.config.hover.delayMs ?? 180);
     this.hoverTimer = setTimeout(() => {
       this.hoverTimer = null;
@@ -222,6 +227,7 @@ export class HoverTranslator {
   updateConfig(nextConfig: MarginConfig): void {
     this.config = nextConfig;
     if (!nextConfig.hover.enabled) {
+      this.hoveredTarget = this.currentBlock = this.dwellTriggeredBlock = null;
       this.clearHoverTimer();
     }
   }

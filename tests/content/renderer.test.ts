@@ -1,3 +1,4 @@
+import { dispatchTrusted } from './trusted-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultMarginConfig } from '@shared/constants';
 import {
@@ -259,7 +260,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     expect(retryBtn.textContent).toBe('↻');
 
     // Click ↻ -> retries ONLY batch 2!
-    retryBtn.click();
+    dispatchTrusted(retryBtn);
     await vi.waitFor(() => {
       expect(p2.querySelector('.margin-trans-root')?.textContent).toContain(
         '已翻译：Second batch',
@@ -385,7 +386,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     });
     hover.mount();
 
-    p.dispatchEvent(
+    dispatchTrusted(p,
       new MouseEvent('mouseover', {
         bubbles: true,
         ctrlKey: true,
@@ -1081,7 +1082,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     const retryBtn = failTarget.querySelector<HTMLButtonElement>(
       '.margin-inline-retry',
     )!;
-    retryBtn.click();
+    dispatchTrusted(retryBtn);
 
     await vi.waitFor(() => {
       expect(failTarget.querySelector('.margin-trans-root')?.textContent).toBe(
@@ -2944,7 +2945,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     expect(retryBtn).not.toBeNull();
 
     // 2. Clicking retry re-fetches upstream (not served from poisoned L1 cache) and mounts full translation!
-    retryBtn!.click();
+    dispatchTrusted(retryBtn!);
     await vi.waitFor(() => {
       expect(para.querySelector('.margin-trans-root')?.textContent).toBe(
         '完整译文：Streaming sentence that drops mid-flight before EOF.',
@@ -3608,7 +3609,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
 
     // Click retry -> re-dispatches ONLY failed Segment 2 at priority 0, then re-hides source in target-only!
     failRequests.length = 0;
-    (failRoot.querySelector('button.margin-inline-retry') as HTMLButtonElement).click();
+    dispatchTrusted((failRoot.querySelector('button.margin-inline-retry') as HTMLButtonElement));
     await vi.waitFor(() => {
       expect(failRoot.querySelectorAll('.margin-trans-seg')).toHaveLength(2);
     });
@@ -4382,9 +4383,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     expect(wave1Dispatches).toBe(1);
 
     // Click `↻` while sibling Wave 1 is STILL in flight -> P2-2: Wave 1 MUST NOT be dispatched a second time!
-    (
-      pinFailTweet.querySelector('button.margin-inline-retry') as HTMLButtonElement
-    ).click();
+    dispatchTrusted(pinFailTweet.querySelector('button.margin-inline-retry') as HTMLButtonElement);
     await vi.waitFor(() => {
       expect(wave0Attempt).toBe(2);
       expect(
@@ -4529,9 +4528,7 @@ describe('renderer & content orchestrator: themes, reversible target-only, retry
     expect(p26Tweet.querySelector('button.margin-inline-retry')).not.toBeNull();
 
     // Click retry -> while pending in flight (`visibleIndices = []`), stale retry button & root MUST be gone and loading shimmer mounted!
-    (
-      p26Tweet.querySelector('button.margin-inline-retry') as HTMLButtonElement
-    ).click();
+    dispatchTrusted(p26Tweet.querySelector('button.margin-inline-retry') as HTMLButtonElement);
     expect(p26Tweet.querySelector('button.margin-inline-retry')).toBeNull();
     expect(p26Tweet.querySelector('.margin-trans-root')).toBeNull();
     expect(p26Tweet.querySelector('.margin-trans-loading')).not.toBeNull();

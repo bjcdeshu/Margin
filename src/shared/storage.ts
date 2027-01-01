@@ -12,6 +12,7 @@ import type {
   MarginConfig,
   ModelCapabilityEntry,
   ModelCapabilityMap,
+  StatusCorner,
 } from './types';
 
 const CAPABILITY_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
@@ -101,6 +102,30 @@ async function rawSet(key: string, value: unknown): Promise<void> {
     return;
   }
   memoryFallback.set(key, clonePlainValue(value));
+}
+
+const POSITION_KEY = 'margin:status-pill-pos:v1';
+
+// Run in the worker: all tabs share one read/modify/write queue. A miss never
+// records a browsing visit. Array order encodes recency without timestamps.
+export function statusPosition(hostname: string, corner?: StatusCorner) {
+  return withStorageKeyLock(POSITION_KEY, async (): Promise<StatusCorner | undefined> => {
+    if (typeof hostname !== 'string' || !hostname || hostname.length > 255 || !/^[a-z0-9._:[\]-]+$/i.test(hostname)) return;
+    const valid = (value: unknown): value is StatusCorner =>
+      typeof value === 'string' && /^(top|bottom)-(left|right)$/.test(value);
+    if (corner !== undefined && !valid(corner)) return;
+    const raw = await rawGet<unknown>(POSITION_KEY);
+    const entries: [string, StatusCorner][] = Array.isArray(raw)
+      ? raw.filter(row => Array.isArray(row) && row.length === 2 &&
+          typeof row[0] === 'string' && valid(row[1])) : [];
+    const index = entries.findIndex(([host]) => host === hostname);
+    const next = corner ?? entries[index]?.[1];
+    if (!next || (index === 0 && entries[0][1] === next)) return next;
+    if (index >= 0) entries.splice(index, 1);
+    entries.unshift([hostname, next]);
+    await rawSet(POSITION_KEY, entries.slice(0, 200));
+    return next;
+  });
 }
 
 function clampSubtitleScale(value: unknown, fallback: number): number {
@@ -392,6 +417,7 @@ async function saveMarginConfigUnlocked(input: MarginConfig): Promise<MarginConf
   const subtitles = normalizedSubtitles(input);
   const config = subtitles === input.subtitles ? input : { ...input, subtitles };
   await rawSet(BRAND.storageKeyConfig, config);
+  invalidateSnapshot();
   if (!hasChromeStorage()) {
     for (const listener of memoryListeners) {
       listener(clonePlainValue(config));
@@ -417,6 +443,43 @@ export async function getMarginConfig(): Promise<MarginConfig> {
   return withStorageKeyLock(BRAND.storageKeyConfig, () =>
     readAndBackfillMarginConfigUnlocked(),
   );
+}
+
+let snapshot: Promise<Readonly<MarginConfig>> | undefined;
+let snapshotEvents: typeof chrome.storage.onChanged | undefined;
+function invalidateSnapshot() {
+  snapshot = undefined;
+}
+function onSnapshotChange(changes: Record<string, chrome.storage.StorageChange>, area: string) {
+  if (area === 'local' && Object.hasOwn(changes, BRAND.storageKeyConfig)) invalidateSnapshot();
+}
+function freezeTree(value: unknown): void {
+  if (!value || typeof value !== 'object') return;
+  for (const child of Object.values(value)) freezeTree(child);
+  Object.freeze(value);
+}
+
+/** Worker-only hot path. Editors still receive private mutable getMarginConfig drafts. */
+export function getMarginConfigSnapshot(): Promise<Readonly<MarginConfig>> {
+  const events = globalThis.chrome?.storage?.onChanged;
+  if (events !== snapshotEvents) {
+    snapshotEvents?.removeListener?.(onSnapshotChange);
+    events?.addListener(onSnapshotChange);
+    snapshotEvents = events;
+    invalidateSnapshot();
+  }
+  if (snapshot) return snapshot;
+  const pending = getMarginConfig().then(config => {
+    // An intervening save / storage event supersedes even a late read.
+    if (snapshot !== pending) return getMarginConfigSnapshot();
+    freezeTree(config);
+    return config;
+  });
+  snapshot = pending;
+  void pending.catch(() => {
+    if (snapshot === pending) invalidateSnapshot();
+  });
+  return pending;
 }
 
 export async function saveMarginConfig(config: MarginConfig): Promise<void> {
@@ -641,6 +704,9 @@ function pinHappyDomMutationObserverCallbacksForTests(): void {
 
 /** Test-only helper to reset in-memory storage between unit tests. */
 export function resetMemoryStorageForTests(): void {
+  invalidateSnapshot();
+  snapshotEvents?.removeListener?.(onSnapshotChange);
+  snapshotEvents = undefined;
   invalidateCapabilities();
   watchingCapabilities = false;
   clearTimeout(diagnosticTimer);

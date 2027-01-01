@@ -36,6 +36,7 @@ import {
   EditorialBadge,
   EmptyState,
   Icon,
+  navigateGroup,
   Metric,
   SegmentedControl,
   SettingGroup,
@@ -631,9 +632,10 @@ export function PromptsGlossaryTab({
         <div
           class="mp-roster-bar"
           role="tablist"
+          onKeyDown={navigateGroup}
           aria-label={lang === 'en' ? 'Assistants' : '助手列表'}
         >
-          {assistantIds.map((id) => {
+          {assistantIds.map((id, index) => {
             const ast = draft.assistants[id];
             if (!ast) return null;
             const isBoundToWebpage = boundWebProvider?.assistantId === id;
@@ -642,6 +644,9 @@ export function PromptsGlossaryTab({
                 key={id}
                 type="button"
                 role="tab"
+                id={`assistant-tab-${index}`}
+                aria-controls="assistant-panel"
+                tabIndex={id === currentAstId ? 0 : -1}
                 data-testid={`assistant-tab-${id}`}
                 class="mp-roster-tab"
                 aria-selected={id === currentAstId ? 'true' : 'false'}
@@ -665,7 +670,8 @@ export function PromptsGlossaryTab({
         </div>
 
         {assistant ? (
-          <div>
+          <div id="assistant-panel" role="tabpanel"
+            aria-labelledby={`assistant-tab-${assistantIds.indexOf(assistant.id)}`}>
             {/* Preset Reset / Template Loader Bar (Staged, never auto-saved) */}
             <div class="mp-row mp-row--between mp-preset-bar">
               <div class="mp-row">
@@ -738,8 +744,9 @@ export function PromptsGlossaryTab({
             ) : null}
 
             <SettingGroup label={lang === 'en' ? 'Assistant Parameters' : '助手参数'}>
-            <FieldRow label={lang === 'en' ? 'Assistant Name' : '助手名称'}>
+            <FieldRow htmlFor="assistant-name" label={lang === 'en' ? 'Assistant Name' : '助手名称'}>
               <input
+                id="assistant-name"
                 type="text"
                 class="mp-input"
                 style={{ minWidth: '300px' }}
@@ -874,6 +881,7 @@ export function PromptsGlossaryTab({
                 />
                 {assistant.temperaturePolicy.mode === 'custom' ? (
                   <input
+                    aria-label={lang === 'en' ? 'Custom temperature' : '自定义温度'}
                     type="number"
                     class="mp-input mp-input--mono"
                     style={{ width: '80px' }}
@@ -959,6 +967,7 @@ export function PromptsGlossaryTab({
 
                 <textarea
                   class="mp-textarea mp-textarea--mono"
+                  aria-label={lang === 'en' ? `Prompt template (${activePromptSlot})` : `提示词模板（${activePromptSlot}）`}
                   data-testid="assistant-prompt-textarea"
                   style={{ minHeight: '150px' }}
                   placeholder={
@@ -996,6 +1005,7 @@ export function PromptsGlossaryTab({
                       <button
                         type="button"
                         class="mp-btn mp-btn--ghost mp-btn--sm"
+                        aria-expanded={showMultiOverride || Boolean(assistant.multiplePrompt?.trim())}
                         onClick={() => setShowMultiOverride((prev) => !prev)}
                       >
                         {assistant.multiplePrompt?.trim()
@@ -1041,6 +1051,7 @@ export function PromptsGlossaryTab({
                   </div>
                   <textarea
                     class="mp-textarea mp-textarea--mono"
+                    aria-label={lang === 'en' ? 'Multi-paragraph template' : '多段覆盖模板'}
                     data-testid="assistant-multiple-prompt-textarea"
                     style={{ minHeight: '96px' }}
                     placeholder={
@@ -1152,6 +1163,7 @@ export function PromptsGlossaryTab({
                 </div>
                 <textarea
                   class="mp-textarea"
+                  aria-label={lang === 'en' ? 'Sample text' : '预览示例原文'}
                   data-testid="preview-sample-textarea"
                   style={{ minHeight: '68px' }}
                   value={sampleText}
@@ -1216,6 +1228,8 @@ export function PromptsGlossaryTab({
               {trialResult ? (
                 <div
                   class="mp-trial-result"
+                  role={trialResult.ok ? 'status' : 'alert'}
+                  aria-live={trialResult.ok ? 'polite' : 'assertive'}
                   data-ok={trialResult.ok ? 'true' : 'false'}
                   data-testid="preview-translate-result"
                 >
@@ -1277,6 +1291,7 @@ export function PromptsGlossaryTab({
                     </span>
                     <textarea
                       class="mp-textarea mp-textarea--mono"
+                      aria-label={lang === 'en' ? `Value for ${envKey}` : `变量 ${envKey} 的值`}
                       rows={envVal.includes('\n') ? Math.min(4, envVal.split('\n').length) : 1}
                       style={{
                         minHeight: envVal.includes('\n') ? '64px' : '32px',
@@ -1310,6 +1325,7 @@ export function PromptsGlossaryTab({
                 <input
                   type="text"
                   class="mp-input mp-input--mono"
+                  aria-label={lang === 'en' ? 'New variable name' : '新变量名'}
                   placeholder="env_key"
                   value={newEnvKey}
                   onInput={(e) => setNewEnvKey((e.currentTarget as HTMLInputElement).value)}
@@ -1317,6 +1333,7 @@ export function PromptsGlossaryTab({
                 <input
                   type="text"
                   class="mp-input mp-input--mono"
+                  aria-label={lang === 'en' ? 'New variable value' : '新变量值'}
                   placeholder="Template value..."
                   value={newEnvVal}
                   onInput={(e) => setNewEnvVal((e.currentTarget as HTMLInputElement).value)}
@@ -1477,6 +1494,7 @@ export function PromptsGlossaryTab({
               <input
                 type="search"
                 class="mp-input"
+                aria-label={lang === 'en' ? 'Search glossary' : '搜索术语库'}
                 data-testid="glossary-search-input"
                 style={{ width: '220px' }}
                 placeholder={
@@ -1582,6 +1600,7 @@ export function PromptsGlossaryTab({
                     type="text"
                     class="mp-input mp-input--mono"
                     placeholder={lang === 'en' ? 'Source term (e.g. LLM)' : '源词 (如 LLM)'}
+                    aria-label={lang === 'en' ? `Source term ${idx + 1}` : `源词 ${idx + 1}`}
                     value={item.k}
                     onInput={(e) => {
                       const val = (e.currentTarget as HTMLInputElement).value;
@@ -1604,6 +1623,7 @@ export function PromptsGlossaryTab({
                   <input
                     type="text"
                     class="mp-input"
+                    aria-label={lang === 'en' ? `Translation ${idx + 1}` : `指定译法 ${idx + 1}`}
                     placeholder={
                       lang === 'en'
                         ? 'Keep original untranslated (leave empty)'
@@ -1622,6 +1642,7 @@ export function PromptsGlossaryTab({
                     type="text"
                     class="mp-input mp-input--mono mp-glossary-domain"
                     placeholder={lang === 'en' ? 'Domain (x.com)' : '限定域名 (如 x.com)'}
+                    aria-label={lang === 'en' ? `Domain ${idx + 1}` : `限定域名 ${idx + 1}`}
                     value={item.domain ?? ''}
                     onInput={(e) => {
                       const val = (e.currentTarget as HTMLInputElement).value;
@@ -1640,7 +1661,7 @@ export function PromptsGlossaryTab({
                   <button
                     type="button"
                     class="mp-icon-btn"
-                    aria-label={`Remove term ${item.k || idx}`}
+                    aria-label={lang === 'en' ? `Remove term ${item.k || idx + 1}` : `删除术语 ${item.k || idx + 1}`}
                     onClick={() =>
                       onMutate((d) => {
                         d.glossary = d.glossary.filter((_, i) => i !== idx);
@@ -1676,6 +1697,7 @@ export function PromptsGlossaryTab({
           <div class="mp-code-frame">
             <textarea
               class="mp-textarea mp-textarea--mono"
+              aria-label={lang === 'en' ? 'Bulk glossary entries' : '批量导入术语'}
               data-testid="glossary-bulk-textarea"
               style={{ minHeight: '120px' }}
               placeholder={'LLM\nContext Window = 上下文窗口\nParry = 弹反 @x.com'}

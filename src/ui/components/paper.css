@@ -6,6 +6,8 @@
 
 /* ---------- 1. Extended tokens (layered on top of @shared/tokens.css) ---------- */
 :root {
+  --muted: #5c574e;
+  --muted-soft: #6d6659;
   --surface: #fffefa;
   --surface-sunken: #f4f1e9;
   --surface-hover: #f7f4ec;
@@ -41,6 +43,8 @@
 }
 
 :root[data-display-mode="night"] {
+  --muted: #bcb29e;
+  --muted-soft: #aaa08d;
   --surface: #1d1b17;
   --surface-sunken: #12110e;
   --surface-hover: #23211c;
@@ -68,8 +72,8 @@
     --paper-warm: #242119;
     --ink: #ece4d2;
     --ink-soft: rgba(236, 228, 210, 0.86);
-    --muted: #aaa18d;
-    --muted-soft: #817764;
+    --muted: #bcb29e;
+    --muted-soft: #aaa08d;
     --rule: rgba(135, 116, 83, 0.26);
     --rule-soft: rgba(135, 116, 83, 0.14);
     --rule-strong: rgba(201, 148, 85, 0.3);
@@ -134,9 +138,16 @@ body {
 }
 
 /* Focus: crisp outline that follows radius and never fights component shadows */
-:where(a, button, summary, [tabindex]):focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--focus-ring) 72%, transparent);
+:where(a, button, summary, input, select, textarea, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+.mp-save-feedback:empty {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
 }
 
 .mp-wordmark {
@@ -944,11 +955,7 @@ body {
 
 .mp-input:focus,
 .mp-select:focus,
-.mp-textarea:focus,
-.mp-input:focus-visible,
-.mp-select:focus-visible,
-.mp-textarea:focus-visible {
-  outline: none;
+.mp-textarea:focus {
   background: var(--surface);
   border-color: color-mix(in srgb, var(--focus-ring) 70%, transparent);
   box-shadow: var(--ring);

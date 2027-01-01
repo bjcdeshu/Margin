@@ -1,4 +1,4 @@
-import { useEffect } from 'preact/hooks';
+import { useEffect, useLayoutEffect } from 'preact/hooks';
 import type { UiColorMode } from '@shared/types';
 
 export function resolveDisplayMode(mode: UiColorMode): 'paper' | 'night' {
@@ -25,7 +25,11 @@ export function applyUiColorModeToDocument(
   return resolved;
 }
 
-export function useUiColorMode(mode: UiColorMode): void {
+export function useUiColorMode(mode: UiColorMode, lang: 'zh-CN' | 'en'): void {
+  useLayoutEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
+
   useEffect(() => {
     if (typeof document === 'undefined') return;
     applyUiColorModeToDocument(mode, document);

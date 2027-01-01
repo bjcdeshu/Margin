@@ -80,6 +80,7 @@ export interface YoutubePipPlayerOptions {
 }
 
 interface PipUiStrings {
+  lang: string;
   title: string;
   close: string;
   play: string;
@@ -104,6 +105,7 @@ function getPipStrings(langHint?: string): PipUiStrings {
 
   if (isZh) {
     return {
+      lang: 'zh-CN',
       title: 'Margin 双语画中画',
       close: '关闭画中画',
       play: '播放',
@@ -121,6 +123,7 @@ function getPipStrings(langHint?: string): PipUiStrings {
   }
 
   return {
+    lang: 'en',
     title: 'Margin Bilingual Picture-in-Picture',
     close: 'Close Picture-in-Picture',
     play: 'Play',
@@ -511,9 +514,10 @@ export class YoutubePipPlayer {
     strings: PipUiStrings,
   ): 'stream' | 'moved' {
     const doc = pipWindow.document;
-    doc.title = strings.title;
     doc.head.replaceChildren();
     doc.body.replaceChildren();
+    doc.documentElement.lang = strings.lang;
+    doc.title = strings.title;
 
     const meta = doc.createElement('meta');
     meta.name = 'viewport';
@@ -772,6 +776,9 @@ export class YoutubePipPlayer {
     if (activeTag === 'INPUT' || activeTag === 'TEXTAREA') return;
 
     const key = event.key.toLowerCase();
+    // Let the browser synthesize the button click (Enter on keydown, Space on keyup).
+    if ((key === ' ' || key === 'enter') &&
+        (activeTag === 'BUTTON' || (event.target as Element | null)?.closest?.('button'))) return;
     if (key === ' ' || key === 'k') {
       event.preventDefault();
       if (video.paused) {
