@@ -389,6 +389,71 @@ describe('input-translate: Triple-Space, Alt+I, CJK direction, ShadowRoot, Escap
     translator.destroy();
   });
 
+  it.each(['compositionend', 'blur', 'focusout', 'keydown', 'window blur'])(
+    'tracks nested IME on the editable root and releases it on %s', async end => {
+      const editor = document.createElement('div');
+      editor.setAttribute('contenteditable', 'true');
+      editor.tabIndex = 0;
+      const child = document.createElement('span');
+      child.textContent = '译写草稿';
+      editor.append(child);
+      document.body.append(editor);
+      editor.focus();
+      let calls = 0;
+      const translator = new InputQuickTranslator({
+        config: createDefaultMarginConfig(),
+        transport: async req => {
+          calls++;
+          return { ok: true, requestId: req.requestId, providerId: 'mock', model: 'mock',
+            items: [{ id: 1, trans: 'Draft' }], diagnostic: mockDiag() };
+        },
+      });
+      translator.mount();
+      try {
+        child.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+        dispatchTrusted(child, new KeyboardEvent('keydown', { key: 'a', isComposing: true, bubbles: true }));
+        const processKey = new KeyboardEvent('keydown', { key: 'Process', bubbles: true });
+        Object.defineProperty(processKey, 'keyCode', { value: 229 });
+        dispatchTrusted(child, processKey);
+        expect(await translator.translateActiveElement()).toBe(false);
+        expect(calls).toBe(0);
+        if (end === 'window blur') window.dispatchEvent(new Event('blur'));
+        else if (end === 'keydown') dispatchTrusted(child, new KeyboardEvent(end, { key: 'a', bubbles: true }));
+        else editor.dispatchEvent(new Event(end, { bubbles: end !== 'blur' }));
+        expect(await translator.translateActiveElement()).toBe(true);
+        expect(calls).toBe(1);
+      } finally {
+        translator.destroy();
+      }
+    },
+  );
+
+  it('recovers the focused Shadow DOM field on a normal key after a missing compositionend', async () => {
+    const host = document.createElement('div');
+    const input = document.createElement('textarea');
+    input.value = 'Pending draft';
+    host.attachShadow({ mode: 'open' }).append(input);
+    document.body.append(host);
+    input.focus();
+    const translator = new InputQuickTranslator({
+      config: createDefaultMarginConfig(),
+      transport: async req => ({
+        ok: true, requestId: req.requestId, providerId: 'mock', model: 'mock',
+        items: [{ id: 1, trans: '待译草稿' }], diagnostic: mockDiag(),
+      }),
+    });
+    translator.mount();
+    try {
+      input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, composed: true }));
+      expect(await translator.translateActiveElement()).toBe(false);
+      dispatchTrusted(window, new KeyboardEvent('keydown', { key: 'a' }));
+      expect(await translator.translateActiveElement()).toBe(true);
+      expect(input.value).toBe('待译草稿');
+    } finally {
+      translator.destroy();
+    }
+  });
+
   it('aborts in-flight input translation and never overwrites user typing or IME composition started while waiting', async () => {
     const config = createDefaultMarginConfig();
     const signals: AbortSignal[] = [];

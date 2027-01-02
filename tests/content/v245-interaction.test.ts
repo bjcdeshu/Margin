@@ -6,6 +6,7 @@ import { InputQuickTranslator } from '../../src/content/input-translate';
 import { HoverTranslator } from '../../src/content/hover-translate';
 import { MarginContentController } from '../../src/content';
 import { WebpageRenderer } from '../../src/content/renderer';
+import { tokenizeParagraph } from '../../src/content/rich-text';
 import * as walker from '../../src/content/dom-walker';
 import { dispatchTrusted } from './trusted-event';
 
@@ -138,6 +139,56 @@ it.each(['finish', 'stop', 'destroy'])('keeps sub-400ms work silent on %s and ca
   vi.advanceTimersByTime(1500);
   expect(document.querySelector('[data-margin-host="page-status"]')).toBeNull();
   renderer.destroy();
+});
+
+it.each(['stop', 'dismiss'])('keeps partial failures behind progress and handles %s', outcome => {
+  const { renderer, refresh, finish } = startProgress();
+  const block = document.createElement('p');
+  block.textContent = 'failed';
+  document.body.append(block);
+  renderer['failedBlockTasks'].set(block, {
+    block, tokenized: tokenizeParagraph(block), cacheKey: 'failed', charCount: 6, scene: 'webpage',
+  });
+  renderer['lastError'] = 'Offline';
+  refresh();
+  vi.advanceTimersByTime(400);
+  const pill = renderer['statusPillEl']!;
+  const action = renderer['statusActionBtn']!;
+  expect(pill.dataset.tone).toBe('progress');
+  expect(action.dataset.action).toBe('stop');
+  if (outcome === 'stop') {
+    dispatchTrusted(action);
+    expect(renderer.getPageState().active).toBe(false);
+  } else {
+    finish();
+    expect(action.dataset.action).toBe('retry-failed');
+    expect(renderer['statusLabelEl']?.textContent).toBe('Offline');
+    dispatchTrusted(renderer['statusCloseBtn']!);
+    refresh();
+    expect(pill.hidden).toBe(true);
+    expect(renderer.getPageState().lastError).toBeUndefined();
+    expect(renderer['failedBlockTasks'].has(block)).toBe(true);
+  }
+  renderer.destroy();
+});
+
+it.each([0, 400])('cleans up a document detached after %ims without leaving a shadow host', ms => {
+  const { renderer, refresh } = startProgress();
+  vi.advanceTimersByTime(ms);
+  const previous = Object.getOwnPropertyDescriptor(document, 'defaultView');
+  Object.defineProperty(document, 'defaultView', { configurable: true, value: null });
+  try {
+    bindStatusPosition(document.createElement('div'), 'https://example.org').destroy();
+    vi.advanceTimersByTime(400);
+    refresh();
+    expect(document.querySelector('[data-margin-host="page-status"]')).toBeNull();
+    expect(renderer['statusPosition']).toBeUndefined();
+    expect(renderer['stopStatusScroll']).toBeUndefined();
+  } finally {
+    if (previous) Object.defineProperty(document, 'defaultView', previous);
+    else Reflect.deleteProperty(document, 'defaultView');
+    renderer.destroy();
+  }
 });
 
 it('shows compact progress at 400ms, respects fullscreen and fades once at 800ms', () => {

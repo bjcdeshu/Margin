@@ -181,6 +181,9 @@ describe('PDF Paragraph Extractor & Quiet Paper PDF Studio', () => {
     expect(validateRemotePdfUrl('http://example.com/paper.pdf')).toBe(
       'http://example.com/paper.pdf',
     );
+    for (const url of ['http://localhost:8000/a.pdf', 'http://192.168.1.2/b.pdf', 'http://[::1]/c.pdf']) {
+      expect(validateRemotePdfUrl(url)).toBe(url);
+    }
     expect(validateRemotePdfUrl('file:///etc/passwd')).toBeNull();
     expect(validateRemotePdfUrl('javascript:alert(1)')).toBeNull();
     expect(validateRemotePdfUrl('data:application/pdf;base64,JVBERi0=')).toBeNull();

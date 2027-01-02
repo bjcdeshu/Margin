@@ -8,6 +8,7 @@ import {
   sweepOrphanedDnrSessionRules,
 } from '../../src/background';
 import { BRAND } from '@shared/brand';
+import { isPrivateOrLocalUrl } from '@shared/url-match';
 
 const VALID_PNG_BYTES = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
@@ -140,6 +141,41 @@ describe('Background Sender Isolation & Hardened DNR Image Fetching (#127 #3)', 
     } as unknown as chrome.runtime.Port);
     expect(ownDisconnect).not.toHaveBeenCalled();
     expect(ownAddMsgListener).toHaveBeenCalledTimes(1);
+  });
+
+  it('applies identical private and reserved address rules to page exclusions and image targets', () => {
+    const blocked = [
+      '192.0.0.1', '192.0.2.123', '192.88.99.4', '198.18.0.1', '198.19.255.255',
+      '198.51.100.5', '203.0.113.5', '224.0.0.1', '250.1.1.1', '0x7f000001',
+      '[::]', '[::1]', '[fc00::1]', '[fdff::1]', '[febf::1]', '[fec0::1]', '[ff02::1]',
+      '[::ffff:169.254.169.254]', '[::ffff:0:192.168.1.1]', '[::127.0.0.1]',
+      '[64:ff9b::10.1.1.1]', '[64:ff9b:1::808:808]', '[2002:7f00::1]', '[2002::1]',
+      '[2002:a9fe:a9fe::1]', '[2001:0:808:808:8000:1234:5601:5601]', // client 169.254.169.254
+      '[2001:0:c0a8:1:8000:1234:f7f7:f7f7]', // server 192.168.0.1
+    ];
+    const allowed = [
+      '198.20.0.1', '223.255.255.255', 'cdn.example.org', '[2606:4700:4700::1111]',
+      '[::ffff:8.8.8.8]', '[64:ff9b::8.8.8.8]', '[2002:808:808::1]',
+      '[2001:0:808:808:8000:1234:fefe:fefe]',
+    ];
+    for (const host of [...blocked, ...allowed]) {
+      const url = 'https://' + host + '/image.png';
+      expect(isPrivateOrLocalUrl(url), url).toBe(blocked.includes(host));
+      expect(isBlockedImageTargetUrl(url), url).toBe(blocked.includes(host));
+    }
+  });
+
+  it('rejects a compressed 6to4 redirect before a second image request', async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, {
+      status: 302, headers: { location: 'http://[2002:7f00::1]/image.png' },
+    }));
+    const result = await fetchImageDataUrlWithDnr(
+      { imageUrl: 'https://cdn.example.com/image.png', refererUrl: 'https://example.com' },
+      { fetchImpl, dnrApi: { updateSessionRules: vi.fn(async () => undefined) } },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/private|loopback/i);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it('blocks private, loopback, link-local, ULA, and IPv4-mapped IPv6 targets both pre-fetch and post-redirect', async () => {

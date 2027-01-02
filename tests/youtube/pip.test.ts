@@ -451,6 +451,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
 
     const container = document.createElement('div');
     const video = createMockVideo();
+    Object.defineProperty(video, 'paused', { value: false });
     video.currentTime = 1.5;
     Object.defineProperty(video, 'textTracks', {
       value: [
@@ -1455,6 +1456,7 @@ describe('YouTube Bilingual Document PiP & Guardrail 2 Fallback', () => {
     });
 
     const video = createMockVideo();
+    Object.defineProperty(video, 'paused', { value: false });
     let activeSrc = 'https://academy.example.org/video-1.mp4';
     Object.defineProperty(video, 'currentSrc', {
       get: () => activeSrc,

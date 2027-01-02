@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDefaultMarginConfig } from '@shared/constants';
+import { dispatchTrusted } from '../content/trusted-event';
 import type {
   MarginConfig,
   SubtitleCue,
@@ -835,6 +836,43 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     document.body.innerHTML = '';
   });
 
+  it.each([true, false])('requires a trusted gesture for a paused showing track (muted=%s)', async muted => {
+    setTestUrl('https://courses.example.edu/lesson');
+    const track = createSpiedTextTrack({
+      initialMode: 'showing', cues: [{ startTime: 0, endTime: 5, text: 'Lecture introduction' }],
+    });
+    const video = createXVideoElement({
+      paused: true, muted, textTracks: createFakeTrackList([track.track]).list,
+    });
+    document.body.append(video);
+    const translateBatch = vi.fn(async (req: TranslateBatchRequest) => ({
+      ok: true, requestId: req.requestId, providerId: 'mock', model: 'mock',
+      items: req.items.map(item => ({ id: item.id, trans: '课程介绍' })), diagnostic: {} as never,
+    }));
+    const controller = createSubtitleIsolatedController({
+      loadConfig: async () => createDefaultMarginConfig(),
+      subscribeConfig: () => () => {}, translateBatch,
+    });
+    try {
+      await controller.start();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translateBatch).not.toHaveBeenCalled();
+      video.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+      video.click();
+      video.dispatchEvent(new KeyboardEvent('keydown', { key: 'c', bubbles: true }));
+      video.dispatchEvent(new Event('volumechange'));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(translateBatch).not.toHaveBeenCalled();
+      expect(video.hasAttribute(NATIVE_CUE_SUPPRESSED_ATTR)).toBe(false);
+      dispatchTrusted(video, new KeyboardEvent('keydown', { key: 'c', bubbles: true }));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(translateBatch).toHaveBeenCalledTimes(1);
+      expect(controller.getCues()[0]?.trans).toBe('课程介绍');
+    } finally {
+      controller.destroy();
+    }
+  });
+
   it('(a, b, f) dwells on muted X card -> renders clean Style 1 capsule, suppresses X React caption layer, NEVER writes TextTrack.mode, and resumes in 0ms on CC OFF -> ON', async () => {
     setTestUrl('https://x.com/home');
 
@@ -912,6 +950,7 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     await controller.start();
 
     // Before 2500ms timeline dwell: 0 translate calls, X's own caption stays visible!
+    ccBtn.click(); // A page-generated click must not bypass the muted autoplay dwell.
     await vi.advanceTimersByTimeAsync(2_000);
     expect(translateSpy).toHaveBeenCalledTimes(0);
     expect(document.getElementById(SUBTITLE_OVERLAY_HOST_ID)).toBeNull();
@@ -969,7 +1008,7 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     expect(xCaptionWrapper.hasAttribute(NATIVE_CAPTION_HIDDEN_ATTR)).toBe(true);
 
     // Secondary CC-OFF signal: X build keeps `mode = 'hidden'` on CC click but unmounts its caption DOM across 2 cuechanges (+250ms confirm each)
-    ccBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    dispatchTrusted(ccBtn);
     xCaptionWrapper.remove();
     trackCtrl.fireCueChange();
     await vi.advanceTimersByTimeAsync(320);
@@ -981,7 +1020,7 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
 
     // Clicking CC ON during an inter-cue gap (`activeCues = []`), then next cue arrives -> Margin recovers automatically! (P2-5)
     trackCtrl.activeCues.length = 0;
-    ccBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    dispatchTrusted(ccBtn);
     await vi.advanceTimersByTimeAsync(350);
     expect(document.getElementById(SUBTITLE_OVERLAY_HOST_ID)).toBeNull();
 
@@ -1336,7 +1375,7 @@ describe('v2.3.7 Suite 5: X / HTML5 SubtitleIsolatedController Lifecycle, Zero m
     expect(treeWalkerSpy).toHaveBeenCalledTimes(0);
 
     // P2-5: Non-CC click (Play/Pause) followed by a slow React commit (100ms > 2 frames, < 250ms) across 2 cuechanges must NOT false-trigger OFF!
-    playToggle.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    dispatchTrusted(playToggle);
     for (let c = 0; c < 2; c += 1) {
       xCap.remove();
       trackCtrl.fireCueChange();

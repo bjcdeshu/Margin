@@ -2097,8 +2097,8 @@ export class WebpageRenderer {
         ev.preventDefault();
         ev.stopPropagation();
         // The open status root is for presentation, never a source of authority.
-        const action = this.failedBlockTasks.size && this.lastError ? 'retry-failed'
-          : this.inFlightBlockSet.size + this.pendingViewportQueue.size > 0 ? 'stop' : null;
+        const action = this.inFlightBlockSet.size || this.pendingViewportQueue.size ? 'stop'
+          : this.failedBlockTasks.size && this.lastError ? 'retry-failed' : null;
         if (action === 'stop') {
           this.onManualStop?.();
           this.restorePage();
@@ -2143,16 +2143,16 @@ export class WebpageRenderer {
       closeBtn.textContent = '×';
       closeBtn.setAttribute('aria-label', 'Dismiss');
       closeBtn.addEventListener('click', (ev) => {
-        if (!ev.isTrusted || this.statusCloseBtn !== closeBtn || closeBtn.getRootNode() !== shadow) return;
+        if (!ev.isTrusted || this.statusCloseBtn !== closeBtn || closeBtn.getRootNode() !== shadow ||
+            this.inFlightBlockSet.size || this.pendingViewportQueue.size) return;
         ev.preventDefault();
         ev.stopPropagation();
+        this.lastError = undefined;
         this.hideStatusPill();
       });
 
       pill.append(spinner, label, actionBtn, closeBtn);
       shadow.append(style, pill);
-      mountParent.appendChild(host);
-
       this.stopStatusScroll?.();
       this.statusPosition?.destroy();
       this.statusPosition = bindStatusPosition(pill, this.getUrl());
@@ -2163,6 +2163,7 @@ export class WebpageRenderer {
       this.statusActionCopy = copy;
       this.statusActionBtn = actionBtn;
       this.statusCloseBtn = closeBtn;
+      mountParent.appendChild(host);
       syncFullscreenFloatingVisibility(this.doc);
     });
   }
@@ -2226,9 +2227,27 @@ export class WebpageRenderer {
     if (this.statusHost && !this.statusHost.hidden) this.statusHost.hidden = true;
   }
 
+  private unmountStatusPill(): void {
+    this.hideStatusPill();
+    this.statusPosition?.destroy();
+    this.statusPosition = undefined;
+    this.statusHost?.remove();
+    this.statusHost = null;
+    this.statusPillEl = null;
+    this.statusSpinnerEl = null;
+    this.statusLabelEl = null;
+    this.statusActionCopy = null;
+    this.statusActionBtn = null;
+    this.statusCloseBtn = null;
+  }
+
   private refreshStatusPill(delayElapsed = false): void {
+    if (!this.doc.defaultView) {
+      this.unmountStatusPill();
+      return;
+    }
     const inFlight = this.inFlightBlockSet.size + this.pendingViewportQueue.size;
-    const error = this.failedBlockTasks.size ? this.lastError : undefined;
+    const error = !inFlight && this.failedBlockTasks.size ? this.lastError : undefined;
     const visible = this.statusHost?.isConnected && !this.statusHost.hidden;
     if (!this.active || (!error && !inFlight && (!visible || !this.sessionDoneBlocks))) {
       this.hideStatusPill();
@@ -6310,17 +6329,7 @@ export class WebpageRenderer {
     const contextInvalidated = Boolean(options.contextInvalidated);
     this.cleanupThemeObserver();
     this.restorePage({ onlyOwnedNodes: contextInvalidated });
-    this.clearStatusHideTimer();
-    this.statusPosition?.destroy();
-    this.statusPosition = undefined;
-    this.statusHost?.remove();
-    this.statusHost = null;
-    this.statusPillEl = null;
-    this.statusSpinnerEl = null;
-    this.statusLabelEl = null;
-    this.statusActionCopy = null;
-    this.statusActionBtn = null;
-    this.statusCloseBtn = null;
+    this.unmountStatusPill();
     this.fullscreenCleanup?.();
     this.fullscreenCleanup = null;
     this.userInteractionCleanup?.();

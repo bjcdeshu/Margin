@@ -301,6 +301,57 @@ describe('selection-popover: Shadow isolation, trigger modes, <a> link safety, w
     popover.destroy();
   });
 
+  it.each(['lostpointercapture', 'blur', 'close'])('ends only the captured header drag on %s', end => {
+    const config = createDefaultMarginConfig();
+    config.selection.enabled = true;
+    config.selection.triggerMode = 'instant';
+    const popover = new SelectionPopover({ config, transport: () => new Promise(() => {}) });
+    popover.mount();
+    try {
+      popover.presentForSelection('First', { x: 10, y: 10 });
+      const header = popover.getShadowRoot()!.querySelector<HTMLElement>('.card-header')!;
+      header.setPointerCapture = vi.fn();
+      header.hasPointerCapture = () => true;
+      header.releasePointerCapture = vi.fn();
+      dispatchTrusted(header, new PointerEvent('pointerdown', { pointerId: 7 }));
+      expect(header.setPointerCapture).toHaveBeenCalledWith(7);
+      dispatchTrusted(window, new PointerEvent('pointerup', { pointerId: 8 }));
+      expect(popover.isDragging).toBe(true);
+      if (end === 'close') popover.close();
+      else if (end === 'blur') window.dispatchEvent(new Event('blur'));
+      else dispatchTrusted(header, new PointerEvent(end, { pointerId: 7 }));
+      expect(popover.isDragging).toBe(false);
+      expect(header.releasePointerCapture).toHaveBeenCalledWith(7);
+      expect(popover.state).toBe(end === 'close' ? 'closed' : 'card');
+      window.dispatchEvent(new Event('blur'));
+      expect(header.releasePointerCapture).toHaveBeenCalledTimes(1);
+    } finally {
+      popover.destroy();
+    }
+  });
+
+  it.each(['close', 'destroy', 'replace', 'reopen'])('discards pending glossary feedback on %s', action => {
+    const config = createDefaultMarginConfig();
+    config.selection.enabled = true;
+    config.selection.triggerMode = 'instant';
+    const popover = new SelectionPopover({ config, transport: () => new Promise(() => {}) });
+    popover.mount();
+    popover.presentForSelection('First', { x: 10, y: 10 });
+    expect(popover.toggleGlossaryEditor()).toBe(true);
+    const save = popover.saveGlossaryEntry();
+    if (action === 'close') popover.close();
+    if (action === 'destroy') popover.destroy();
+    if (action === 'reopen') popover.toggleGlossaryEditor();
+    if (action !== 'reopen') popover.presentForSelection('Second', { x: 20, y: 20 });
+    expect(popover.toggleGlossaryEditor()).toBe(true);
+    return save.then(saved => {
+      expect(saved).toBe(true);
+      expect(popover['glossaryFeedbackTimer']).toBeNull();
+      expect(popover['glossaryStatusEl']?.hidden).toBe(true);
+      expect(popover['glossaryEditorOpen']).toBe(true);
+    }).finally(() => popover.destroy());
+  });
+
   it('releases card header dragging on both window pointerup and window pointercancel, and hides during fullscreen', async () => {
     const config = createDefaultMarginConfig();
     config.selection.enabled = true;

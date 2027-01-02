@@ -35,7 +35,9 @@ interface Drag {
 
 /** Fixed CSS insets keep the snapped pill anchored through resize and text changes. */
 export function bindStatusPosition(pill: HTMLElement, url: string) {
-  const win = pill.ownerDocument.defaultView!;
+  const view = pill.ownerDocument.defaultView;
+  if (!view) return { cancel() {}, destroy() {} };
+  const win = view;
   let hostname = '';
   try { hostname = new URL(url).hostname; } catch { /* detached documents */ }
   let corner: StatusCorner = DEFAULT_POSITION;

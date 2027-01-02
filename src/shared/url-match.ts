@@ -115,143 +115,50 @@ export function isUnsupportedBrowserUrl(url: string): boolean {
   );
 }
 
-function isPrivateOrReservedIpv4(ip: string): boolean {
-  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
-  if (!ipv4) return false;
-  const a = Number(ipv4[1]);
-  const b = Number(ipv4[2]);
-  const c = Number(ipv4[3]);
-  const d = Number(ipv4[4]);
-  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
-
-  if (a === 0 || a === 10 || a === 127) return true;
+function reservedV4(a: number, b: number, c: number): boolean {
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  return false;
+  if (a === 192) return b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99);
+  if (a === 198) return b === 18 || b === 19 || (b === 51 && c === 100);
+  return a === 203 && b === 0 && c === 113;
 }
 
-function parseIpv6Hextets(rawIpv6: string): number[] | null {
-  const withoutZone = rawIpv6.split('%')[0]?.trim().toLowerCase() ?? '';
-  if (!withoutZone) return null;
+// URL.hostname has already validated the literal and converted dotted IPv6 tails to hex.
+function reservedV6(host: string): boolean {
+  const [left, right] = host.slice(1, -1).split('::');
+  const parts = (s: string) => s ? s.split(':').map(x => parseInt(x, 16)) : [];
+  const words = parts(left);
+  const tail = parts(right);
+  while (words.length + tail.length < 8) words.push(0);
+  const [a, b, c, d, e, f, g, h] = words.concat(tail);
+  const embedded = (hi: number, lo: number) => reservedV4(hi >>> 8, hi & 255, lo >>> 8);
 
-  let normalized = withoutZone;
-  const lastColon = normalized.lastIndexOf(':');
-  if (lastColon !== -1 && normalized.includes('.')) {
-    const ipv4Tail = normalized.slice(lastColon + 1);
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ipv4Tail);
-    if (!m) return null;
-    const o1 = Number(m[1]);
-    const o2 = Number(m[2]);
-    const o3 = Number(m[3]);
-    const o4 = Number(m[4]);
-    if (o1 > 255 || o2 > 255 || o3 > 255 || o4 > 255) return null;
-    const hi = ((o1 << 8) | o2).toString(16);
-    const lo = ((o3 << 8) | o4).toString(16);
-    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  if ((a & 0xfe00) === 0xfc00 || a >= 0xfe80) return true; // ULA, link/site-local, multicast
+  if (a === 0x2002) return embedded(b, c); // 6to4
+  if (a === 0x2001 && b === 0) {
+    // Teredo carries a server address and a bitwise-inverted client address (RFC 4380).
+    return embedded(c, d) || embedded(g ^ 0xffff, h ^ 0xffff);
   }
-
-  const doubleColonParts = normalized.split('::');
-  if (doubleColonParts.length > 2) return null;
-
-  const parseSide = (side: string): number[] | null => {
-    if (!side) return [];
-    const tokens = side.split(':');
-    const nums: number[] = [];
-    for (const tok of tokens) {
-      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
-      nums.push(Number.parseInt(tok, 16));
-    }
-    return nums;
-  };
-
-  if (doubleColonParts.length === 2) {
-    const left = parseSide(doubleColonParts[0]);
-    const right = parseSide(doubleColonParts[1]);
-    if (!left || !right) return null;
-    const missing = 8 - (left.length + right.length);
-    if (missing < 1) return null;
-    return [...left, ...new Array<number>(missing).fill(0), ...right];
+  if (a === 0x64 && b === 0xff9b) {
+    return c === 1 || (!(c || d || e || f) && embedded(g, h)); // local /48 or NAT64 /96
   }
-
-  const full = parseSide(normalized);
-  if (!full || full.length !== 8) return null;
-  return full;
+  // Compatible (includes :: and ::1), mapped and translated IPv4.
+  return !(a || b || c || d) &&
+    ((!e && (!f || f === 0xffff)) || (e === 0xffff && !f)) && embedded(g, h);
 }
 
-function isPrivateOrReservedIpv6(bracketedHost: string): boolean {
-  const inner = bracketedHost.slice(1, -1);
-  const g = parseIpv6Hextets(inner);
-  if (!g) return false;
-
-  const allZeroPrefix6 =
-    g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
-  // `::` (unspecified) or `::1` (loopback)
-  if (allZeroPrefix6 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) {
-    return true;
-  }
-
-  // IPv4-mapped `::ffff:0:0/96`, IPv4-compatible `::/96`, IPv4-translated `::ffff:0:0:0/96`, or NAT64 `64:ff9b::/96`
-  const isV4Mapped =
-    g[0] === 0 &&
-    g[1] === 0 &&
-    g[2] === 0 &&
-    g[3] === 0 &&
-    g[4] === 0 &&
-    g[5] === 0xffff;
-  const isV4Translated =
-    g[0] === 0 &&
-    g[1] === 0 &&
-    g[2] === 0 &&
-    g[3] === 0 &&
-    g[4] === 0xffff &&
-    g[5] === 0;
-  const isNat64 =
-    g[0] === 0x0064 &&
-    g[1] === 0xff9b &&
-    g[2] === 0 &&
-    g[3] === 0 &&
-    g[4] === 0 &&
-    g[5] === 0;
-  if (isV4Mapped || allZeroPrefix6 || isV4Translated || isNat64) {
-    const ipv4 = `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
-    return isPrivateOrReservedIpv4(ipv4);
-  }
-
-  // Unique Local `fc00::/7`
-  if ((g[0] & 0xfe00) === 0xfc00) return true;
-  // Link-Local `fe80::/10` or deprecated Site-Local `fec0::/10`
-  if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
-
-  return false;
-}
-
-export function isPrivateOrLocalUrl(rawUrl: string): boolean {
+export function isPrivateOrLocalUrl(rawUrl: string | URL): boolean {
   try {
-    const parsed = new URL(String(rawUrl ?? '').trim());
-    const rawHost = parsed.hostname.toLowerCase();
-    if (!rawHost) return false;
-
-    if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
-      return isPrivateOrReservedIpv6(rawHost);
+    const parsed = typeof rawUrl === 'string' ? new URL(rawUrl) : rawUrl;
+    const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+    if (host.startsWith('[')) return reservedV6(host);
+    if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) {
+      const [a, b, c] = host.split('.').map(Number);
+      return reservedV4(a, b, c);
     }
-
-    const host = rawHost.replace(/\.+$/, '');
-    if (!host) return false;
-
-    if (
-      host === 'localhost' ||
-      host.endsWith('.localhost') ||
-      host.endsWith('.local') ||
-      host.endsWith('.lan') ||
-      host.endsWith('.internal') ||
-      host.endsWith('.home.arpa')
-    ) {
-      return true;
-    }
-
-    return isPrivateOrReservedIpv4(host);
+    return host === 'localhost' || /\.(?:localhost|local|lan|internal|home\.arpa)$/.test(host);
   } catch {
     return false;
   }

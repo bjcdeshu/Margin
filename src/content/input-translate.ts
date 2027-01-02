@@ -598,7 +598,7 @@ export class InputQuickTranslator {
   private spaceTimestamps: number[] = [];
   private lastSpaceTarget: HTMLElement | null = null;
   private activeAbortController: AbortController | null = null;
-  private readonly activeCompositionTargets = new WeakSet<EventTarget>();
+  private activeCompositionTargets = new WeakSet<HTMLElement>();
   private readonly undoSnapshots = new WeakMap<HTMLElement, UndoSnapshot>();
 
   private pillHost: HTMLElement | null = null;
@@ -640,45 +640,34 @@ export class InputQuickTranslator {
       this.spaceTimestamps = [];
     };
 
-    const resolveEventTargets = (ev: Event): EventTarget[] => {
-      if (typeof ev.composedPath === 'function') {
-        const path = ev.composedPath();
-        if (path.length > 0) {
-          return path;
-        }
-      }
-      return ev.target ? [ev.target] : [];
-    };
-
     const onCompositionStart = (ev: Event) => {
-      const targets = resolveEventTargets(ev);
-      if (targets[0]) {
-        this.activeCompositionTargets.add(targets[0]);
-      }
-      if (ev.target) {
-        this.activeCompositionTargets.add(ev.target);
-      }
+      const editable = this.resolveEventEditable(ev);
+      if (editable) this.activeCompositionTargets.add(editable);
       this.spaceTimestamps = [];
     };
     const onCompositionEnd = (ev: Event) => {
-      for (const t of resolveEventTargets(ev)) {
-        this.activeCompositionTargets.delete(t);
+      if (ev.type === 'blur' && ev.target === ev.currentTarget) {
+        this.activeCompositionTargets = new WeakSet();
+        return;
       }
-      if (ev.target) {
-        this.activeCompositionTargets.delete(ev.target);
-      }
+      this.clearCompositionForEvent(ev);
     };
 
     win.addEventListener('keydown', onKeyDown, true);
     win.addEventListener('pointerdown', onPointerDown, true);
     win.addEventListener('compositionstart', onCompositionStart, true);
     win.addEventListener('compositionend', onCompositionEnd, true);
+    win.addEventListener('blur', onCompositionEnd, true);
+    win.addEventListener('focusout', onCompositionEnd, true);
 
     this.cleanupListeners = () => {
       win.removeEventListener('keydown', onKeyDown, true);
       win.removeEventListener('pointerdown', onPointerDown, true);
       win.removeEventListener('compositionstart', onCompositionStart, true);
       win.removeEventListener('compositionend', onCompositionEnd, true);
+      win.removeEventListener('blur', onCompositionEnd, true);
+      win.removeEventListener('focusout', onCompositionEnd, true);
+      this.activeCompositionTargets = new WeakSet();
     };
   }
 
@@ -697,20 +686,33 @@ export class InputQuickTranslator {
     return true;
   }
 
-  private resolveCurrentEditableFromEvent(ev?: KeyboardEvent): HTMLElement | null {
-    if (ev && typeof ev.composedPath === 'function') {
-      const path = ev.composedPath();
-      for (const item of path) {
-        if (item instanceof HTMLElement) {
-          const resolved = resolveEditableTarget(item);
-          if (resolved) return resolved;
-        }
+  private resolveEventEditable(ev: Event): HTMLElement | null {
+    for (const item of ev.composedPath()) {
+      if (item instanceof HTMLElement) {
+        const resolved = resolveEditableTarget(item);
+        if (resolved) return resolved;
       }
     }
-    return resolveEditableTarget(deepActiveElement(this.doc));
+    return null;
+  }
+
+  private clearCompositionForEvent(ev: Event): void {
+    if (ev.type === 'keydown' && (ev.target === ev.currentTarget || ev.target === this.doc)) {
+      const editable = resolveEditableTarget(deepActiveElement(this.doc));
+      if (editable) this.activeCompositionTargets.delete(editable);
+      return;
+    }
+    // The editable root is on a child's composed path, even if it has since
+    // become read-only. Avoid re-resolving every ancestor on every keystroke.
+    for (const item of ev.composedPath()) {
+      if (item instanceof HTMLElement && this.activeCompositionTargets.delete(item)) return;
+    }
   }
 
   private handleKeyDown(ev: KeyboardEvent): void {
+    const composing = ev.isComposing || ev.keyCode === 229;
+    if (!composing) this.clearCompositionForEvent(ev);
+
     // 1. Esc cancels in-flight input translation or dismisses visible status/error pill without touching draft
     if (
       ev.key === 'Escape' &&
@@ -731,7 +733,7 @@ export class InputQuickTranslator {
       !ev.altKey &&
       ev.key.toLowerCase() === 'z'
     ) {
-      const editable = this.resolveCurrentEditableFromEvent(ev);
+      const editable = this.resolveEventEditable(ev) ?? resolveEditableTarget(deepActiveElement(this.doc));
       if (editable) {
         const snapshot = this.undoSnapshots.get(editable);
         if (snapshot && readEditableText(editable) === snapshot.translatedText) {
@@ -755,7 +757,7 @@ export class InputQuickTranslator {
     }
 
     // Ignore IME composition keys completely
-    if (ev.isComposing || ev.keyCode === 229) {
+    if (composing) {
       this.spaceTimestamps = [];
       return;
     }
@@ -783,7 +785,7 @@ export class InputQuickTranslator {
       return;
     }
 
-    const editable = this.resolveCurrentEditableFromEvent(ev);
+    const editable = this.resolveEventEditable(ev) ?? resolveEditableTarget(deepActiveElement(this.doc));
     if (!editable) {
       this.spaceTimestamps = [];
       this.lastSpaceTarget = null;
@@ -874,19 +876,8 @@ export class InputQuickTranslator {
       controller.abort();
       this.hidePill();
     };
-    const onFlightCompositionStart = () => {
-      this.activeCompositionTargets.add(editable);
-      editable.addEventListener(
-        'compositionend',
-        () => {
-          this.activeCompositionTargets.delete(editable);
-        },
-        { once: true },
-      );
-      abortOnUserEdit();
-    };
     editable.addEventListener('input', abortOnUserEdit);
-    editable.addEventListener('compositionstart', onFlightCompositionStart);
+    editable.addEventListener('compositionstart', abortOnUserEdit);
     editable.addEventListener('compositionupdate', abortOnUserEdit);
 
     this.showPill(editable, 'Margin · Translating…', false);
@@ -971,10 +962,7 @@ export class InputQuickTranslator {
       return false;
     } finally {
       editable.removeEventListener('input', abortOnUserEdit);
-      editable.removeEventListener(
-        'compositionstart',
-        onFlightCompositionStart,
-      );
+      editable.removeEventListener('compositionstart', abortOnUserEdit);
       editable.removeEventListener('compositionupdate', abortOnUserEdit);
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;

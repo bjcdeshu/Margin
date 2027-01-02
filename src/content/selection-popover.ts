@@ -613,6 +613,7 @@ export class SelectionPopover {
   private activeAbortController: AbortController | null = null;
   private copyFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
   private glossaryFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private glossaryGeneration = 0;
 
   private pointerDownInsideAnchor = false;
   private suppressAnchorClickUntil = 0;
@@ -1011,14 +1012,13 @@ export class SelectionPopover {
     actions.append(glossaryBtn, pinBtn, copyBtn, closeBtn);
     header.append(brandGroup, actions);
 
-    // Header drag support — releases cleanly on window `pointerup` AND `pointercancel`
     header.addEventListener('pointerdown', (ev: PointerEvent) => {
-      if (!accepts(ev)) return;
+      if (!accepts(ev) || this.dragging || ev.button !== 0) return;
       const target = ev.target as Element | null;
       if (target?.closest?.('button')) return;
       ev.preventDefault();
       ev.stopPropagation();
-      this.beginHeaderDrag(ev.clientX, ev.clientY);
+      this.beginHeaderDrag(header, ev);
     });
 
     const body = this.doc.createElement('div');
@@ -1137,9 +1137,14 @@ export class SelectionPopover {
     syncFullscreenFloatingVisibility(this.doc);
   }
 
-  private beginHeaderDrag(startClientX: number, startClientY: number): void {
-    this.cleanupActiveDrag?.();
+  private beginHeaderDrag(header: HTMLElement, start: PointerEvent): void {
     const win = this.doc.defaultView ?? window;
+    const { pointerId, clientX: startClientX, clientY: startClientY } = start;
+    try {
+      header.setPointerCapture?.(pointerId);
+    } catch {
+      return; // The pointer is already inactive.
+    }
 
     this.dragging = true;
     this.cardEl?.setAttribute('data-dragging', 'true');
@@ -1148,25 +1153,32 @@ export class SelectionPopover {
     const initialTop = this.cardTop;
 
     const onMove = (ev: PointerEvent) => {
-      if (!ev.isTrusted || !this.dragging) return;
+      if (!ev.isTrusted || ev.pointerId !== pointerId || !this.dragging) return;
       const dx = ev.clientX - startClientX;
       const dy = ev.clientY - startClientY;
       this.setCardPosition(initialLeft + dx, initialTop + dy);
     };
 
-    const endDrag = (ev?: PointerEvent) => {
-      if (ev && !ev.isTrusted) return;
+    const onRelease = (ev: PointerEvent) => {
+      if (ev.isTrusted && ev.pointerId === pointerId) endDrag();
+    };
+    const endDrag = () => {
       this.dragging = false;
       this.cardEl?.setAttribute('data-dragging', 'false');
       win.removeEventListener('pointermove', onMove);
-      win.removeEventListener('pointerup', endDrag);
-      win.removeEventListener('pointercancel', endDrag);
+      win.removeEventListener('pointerup', onRelease, true);
+      win.removeEventListener('pointercancel', onRelease, true);
+      win.removeEventListener('blur', endDrag);
+      header.removeEventListener('lostpointercapture', onRelease);
       this.cleanupActiveDrag = null;
+      if (header.hasPointerCapture?.(pointerId)) header.releasePointerCapture(pointerId);
     };
 
     win.addEventListener('pointermove', onMove);
-    win.addEventListener('pointerup', endDrag);
-    win.addEventListener('pointercancel', endDrag);
+    win.addEventListener('pointerup', onRelease, true);
+    win.addEventListener('pointercancel', onRelease, true);
+    win.addEventListener('blur', endDrag);
+    header.addEventListener('lostpointercapture', onRelease);
 
     this.cleanupActiveDrag = endDrag;
   }
@@ -1201,6 +1213,8 @@ export class SelectionPopover {
     this.activeAbortController?.abort();
     this.activeAbortController = null;
 
+    this.cleanupActiveDrag?.();
+    this.setGlossaryEditorOpen(false);
     this.uiState = 'trigger';
     this.hostEl.hidden = false;
     this.hostEl.style.display = 'block';
@@ -1492,10 +1506,19 @@ export class SelectionPopover {
     }
   }
 
-  private clearGlossaryFeedbackTimer(): void {
+  private resetGlossaryFeedback(): void {
+    this.glossaryGeneration++;
     if (this.glossaryFeedbackTimer !== null) {
       clearTimeout(this.glossaryFeedbackTimer);
       this.glossaryFeedbackTimer = null;
+    }
+    if (this.glossaryBtn) {
+      this.glossaryBtn.textContent = '+ 存术语';
+      this.glossaryBtn.removeAttribute('data-saved');
+    }
+    if (this.glossaryStatusEl) {
+      this.glossaryStatusEl.textContent = '';
+      this.glossaryStatusEl.hidden = true;
     }
   }
 
@@ -1505,19 +1528,12 @@ export class SelectionPopover {
   }
 
   private resetGlossaryQuickCollectForSelection(): void {
-    this.clearGlossaryFeedbackTimer();
     this.glossaryTargetTouched = false;
     this.setGlossaryEditorOpen(false);
     const eligible = this.isEligibleForGlossaryCollect();
     if (this.glossaryBtn) {
-      this.glossaryBtn.textContent = '+ 存术语';
-      this.glossaryBtn.removeAttribute('data-saved');
       this.glossaryBtn.hidden = !eligible;
       this.glossaryBtn.style.display = eligible ? 'inline-flex' : 'none';
-    }
-    if (this.glossaryStatusEl) {
-      this.glossaryStatusEl.textContent = '';
-      this.glossaryStatusEl.hidden = true;
     }
   }
 
@@ -1532,6 +1548,7 @@ export class SelectionPopover {
 
   private setGlossaryEditorOpen(open: boolean): void {
     const canOpen = open && this.isEligibleForGlossaryCollect();
+    if (!canOpen) this.resetGlossaryFeedback();
     this.glossaryEditorOpen = canOpen;
     if (this.glossaryEditorEl) {
       this.glossaryEditorEl.hidden = !canOpen;
@@ -1581,6 +1598,8 @@ export class SelectionPopover {
       return false;
     }
     const v = (this.glossaryTargetInput?.value ?? '').trim();
+    this.resetGlossaryFeedback();
+    const generation = this.glossaryGeneration;
 
     try {
       const updated = await updateMarginConfig((draft) => {
@@ -1610,6 +1629,8 @@ export class SelectionPopover {
         }
       });
 
+      // Persistence succeeded even if another editor now owns the feedback.
+      if (generation !== this.glossaryGeneration) return true;
       this.config = updated;
 
       if (this.glossaryStatusEl) {
@@ -1621,17 +1642,9 @@ export class SelectionPopover {
         this.glossaryBtn.setAttribute('data-saved', 'true');
       }
 
-      this.clearGlossaryFeedbackTimer();
       this.glossaryFeedbackTimer = setTimeout(() => {
+        if (generation !== this.glossaryGeneration) return;
         this.glossaryFeedbackTimer = null;
-        if (this.glossaryBtn) {
-          this.glossaryBtn.textContent = '+ 存术语';
-          this.glossaryBtn.removeAttribute('data-saved');
-        }
-        if (this.glossaryStatusEl) {
-          this.glossaryStatusEl.textContent = '';
-          this.glossaryStatusEl.hidden = true;
-        }
         this.setGlossaryEditorOpen(false);
       }, 1800);
 
@@ -1643,16 +1656,11 @@ export class SelectionPopover {
 
   close(): void {
     this.cleanupActiveDrag?.();
-    this.clearGlossaryFeedbackTimer();
     this.activeAbortController?.abort();
     this.activeAbortController = null;
     this.uiState = 'closed';
     this.pinned = false;
     this.setGlossaryEditorOpen(false);
-    if (this.glossaryBtn) {
-      this.glossaryBtn.textContent = '+ 存术语';
-      this.glossaryBtn.removeAttribute('data-saved');
-    }
     if (this.cardEl) {
       this.cardEl.style.display = 'none';
       this.cardEl.setAttribute('data-pinned', 'false');
@@ -1706,7 +1714,6 @@ export class SelectionPopover {
       clearTimeout(this.copyFeedbackTimer);
       this.copyFeedbackTimer = null;
     }
-    this.clearGlossaryFeedbackTimer();
     this.cleanupListeners?.();
     this.cleanupListeners = null;
     this.hostEl?.remove();

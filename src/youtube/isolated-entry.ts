@@ -41,6 +41,7 @@ import {
   HTML5_STATUS_DWELL_MS,
   HTML5_TRACK_POLL_MS,
   isHostCaptionsOn,
+  isHtml5VideoPlaying,
   isHtml5VideoPlayingVisible,
   mergeHtml5Cues,
   NATIVE_CAPTION_HIDDEN_ATTR,
@@ -1851,7 +1852,7 @@ export function createSubtitleIsolatedController(
   function isImmediateVideoEngaged(video: HTMLVideoElement): boolean {
     if (engagedVideos.has(video)) return true;
     const volumeOk = video.volume === undefined || Number(video.volume) > 0;
-    if (!video.muted && volumeOk) {
+    if (isHtml5VideoPlaying(video) && !video.muted && volumeOk) {
       engagedVideos.add(video);
       return true;
     }
@@ -1865,7 +1866,7 @@ export function createSubtitleIsolatedController(
         documentPictureInPicture?: { window?: Window | null };
       }
     ).documentPictureInPicture?.window;
-    if ((pipWin && !pipWin.closed) || doc.pictureInPictureElement === video) {
+    if ((pipWin && !pipWin.closed && !video.paused) || doc.pictureInPictureElement === video) {
       engagedVideos.add(video);
       return true;
     }
@@ -2431,7 +2432,7 @@ export function createSubtitleIsolatedController(
       lastPlayingAt: lastPlayingAtMap,
     });
 
-    // Fallback when no video is playing yet: bind a visible engaged or unmuted `showing` video
+    // A paused showing track may bind for CC controls. Binding alone never opens the dispatch gate.
     if (!selected) {
       let bestFallback: HTMLVideoElement | null = null;
       let bestArea = 0;
@@ -2577,12 +2578,7 @@ export function createSubtitleIsolatedController(
           syncHtml5OverlayLayout();
         }
       } else if (event.type === 'volumechange') {
-        if (!video.muted && (video.volume === undefined || Number(video.volume) > 0)) {
-          engagedVideos.add(video);
-          if (video === boundHtml5Video) {
-            evaluateHtml5State(false);
-          }
-        }
+        if (video === boundHtml5Video) evaluateHtml5State(false);
       } else if (event.type === 'emptied') {
         if (video === boundHtml5Video) {
           currentVideoKey = '';
@@ -2613,7 +2609,7 @@ export function createSubtitleIsolatedController(
     };
 
     const onPlayerInteraction = (event: Event) => {
-      if (destroyed) return;
+      if (destroyed || !event.isTrusted) return;
       const video = findEnclosingHtml5Video(event.target, event.type);
       if (!video) return;
       lastPointerActivityAt = Date.now();
