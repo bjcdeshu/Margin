@@ -277,7 +277,7 @@ html[data-margin-mask-revealed="true"] .margin-trans-root[data-margin-theme="mas
   justify-content: center;
   margin-inline-start: 6px;
   padding: 1px 6px;
-  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-family: "Inter", "Segoe UI Variable Text", "MiSans", "Noto Sans SC", ui-sans-serif, system-ui, -apple-system, sans-serif;
   font-size: 12px;
   line-height: 1.35;
   color: color-mix(in srgb, #c99455 64%, var(--margin-effective-color, currentColor) 36%);

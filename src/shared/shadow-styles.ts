@@ -10,7 +10,7 @@ export const SHADOW_HOST_RESET_CSS = /* css */ `
   all: initial !important;
   font-size: 16px !important;
   line-height: 1.5 !important;
-  font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif !important;
+  font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif !important;
   color-scheme: light dark;
   --paper: #fbfaf6;
   --paper-soft: #f2eee4;

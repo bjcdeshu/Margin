@@ -19,7 +19,7 @@ export const PIP_CLEAR_DELAY_MS = 120;
 export const PIP_NOTICE_DURATION_MS = 4_200;
 
 const SUBTITLE_CJK_FALLBACK_SC =
-  '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif';
+  '"PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif';
 const SUBTITLE_CJK_FALLBACK_TC =
   '"PingFang TC", "Heiti TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans TC", sans-serif';
 const SUBTITLE_CJK_FALLBACK_JA =
@@ -41,7 +41,7 @@ const RTL_SUBTITLE_PRIMARY_LANGS = new Set([
 ]);
 
 const LOCALE_SPECIFIC_CJK_FONT_RE =
-  /^(?:pingfang|hiragino|heiti|stheiti|stxihei|stsong|stkaiti|stfangsong|songti|kaiti|fangsong|yu gothic|yugothic|yu mincho|yumincho|meiryo|ms p?(?:gothic|mincho)|bizin|biz udp?(?:gothic|mincho)|osaka|malgun gothic|apple sd gothic|apple ligothic|lihei|dotum|gulim|batang|gungsuh|nanum|microsoft yahei|microsoft jhenghei|dengxian|simhei|simsun|nsimsun|pmingliu|mingliu|dfkai|wenquanyi|source han (?:sans|serif)|noto (?:sans|serif) (?:cjk|sc|tc|hk|jp|kr|mono cjk))\b/i;
+  /^(?:pingfang|hiragino|misans|harmonyos sans|heiti|stheiti|stxihei|stsong|stkaiti|stfangsong|songti|kaiti|fangsong|yu gothic|yugothic|yu mincho|yumincho|meiryo|ms p?(?:gothic|mincho)|bizin|biz udp?(?:gothic|mincho)|osaka|malgun gothic|apple sd gothic|apple ligothic|lihei|dotum|gulim|batang|gungsuh|nanum|microsoft yahei|microsoft jhenghei|dengxian|simhei|simsun|nsimsun|pmingliu|mingliu|dfkai|wenquanyi|source han (?:sans|serif)|noto (?:sans|serif) (?:cjk|sc|tc|hk|jp|kr|mono cjk))\b/i;
 
 const NON_ASCII_CJK_FONT_NAME_RE =
   /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]/;

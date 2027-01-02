@@ -74,6 +74,8 @@ const NON_SERIF_FONT_PATTERNS: readonly string[] = [
   'jetbrains',
   'inconsolata',
   'pingfang',
+  'misans',
+  'harmonyos',
   'heiti',
   'yahei',
   'jhenghei',
@@ -121,11 +123,11 @@ const EDITORIAL_SERIF_PATTERNS: readonly string[] = [
 ];
 
 const WESTERN_UI_SANS_LEAD =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", Roboto, "Helvetica Neue", Arial';
+  '-apple-system, BlinkMacSystemFont, "Inter", "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", Roboto, "Helvetica Neue", Arial';
 
-const FONT_STACK_ZH_CN_SANS = `${WESTERN_UI_SANS_LEAD}, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Source Han Sans SC", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif`;
+const FONT_STACK_ZH_CN_SANS = `${WESTERN_UI_SANS_LEAD}, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Source Han Sans SC", "Noto Sans CJK SC", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif`;
 const FONT_STACK_ZH_CN_SERIF =
-  'Georgia, "Times New Roman", "Songti SC", "STSong", "Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", "SimSun", serif';
+  'Georgia, "Times New Roman", "Source Serif 4", "Noto Serif SC", "Source Han Serif SC", "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", serif';
 
 const FONT_STACK_ZH_TW_SANS = `${WESTERN_UI_SANS_LEAD}, "PingFang TC", "Heiti TC", "Microsoft JhengHei UI", "Microsoft JhengHei", "Source Han Sans TC", "Noto Sans CJK TC", "Noto Sans TC", system-ui, sans-serif`;
 const FONT_STACK_ZH_TW_SERIF =

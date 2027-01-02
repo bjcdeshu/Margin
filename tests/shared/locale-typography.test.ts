@@ -101,20 +101,32 @@ describe('locale-typography: BCP-47 normalization, RTL/LTR direction & CJK Han-U
   it('builds locale-pure CJK & Western font stacks without mixing Japanese Meiryo or Korean Malgun Gothic into Chinese stacks', () => {
     const zhCnSans = resolveTargetFontFamilyCss('zh-CN');
     expect(zhCnSans.startsWith('-apple-system, BlinkMacSystemFont')).toBe(true);
+    expect(zhCnSans).toContain('"Inter"');
     expect(zhCnSans).toContain('"PingFang SC"');
+    expect(zhCnSans).toContain('"MiSans"');
     expect(zhCnSans).toContain('"Microsoft YaHei UI"');
     expect(zhCnSans).toContain('"Microsoft YaHei"');
     expect(zhCnSans).toContain('"Noto Sans SC"');
     expect(zhCnSans).not.toContain('Meiryo');
     expect(zhCnSans).not.toContain('Malgun Gothic');
+    expect(zhCnSans.indexOf('"MiSans"')).toBeLessThan(
+      zhCnSans.indexOf('"Microsoft YaHei UI"'),
+    );
+    expect(zhCnSans.indexOf('"Noto Sans SC"')).toBeLessThan(
+      zhCnSans.indexOf('"Microsoft YaHei UI"'),
+    );
     expect(zhCnSans.indexOf('"Microsoft YaHei"')).toBeLessThan(
       zhCnSans.indexOf('system-ui'),
     );
 
     const zhCnSerif = resolveTargetFontFamilyCss('zh-CN', { serif: true });
     expect(zhCnSerif).toContain('Georgia');
+    expect(zhCnSerif).toContain('"Noto Serif SC"');
     expect(zhCnSerif).toContain('"Songti SC"');
     expect(zhCnSerif).toContain('"SimSun"');
+    expect(zhCnSerif.indexOf('"Noto Serif SC"')).toBeLessThan(
+      zhCnSerif.indexOf('"STSong"'),
+    );
     expect(zhCnSerif).not.toContain('Meiryo');
 
     const zhTwSans = resolveTargetFontFamilyCss('zh-TW');

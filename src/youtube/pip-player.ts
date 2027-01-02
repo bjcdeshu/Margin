@@ -986,7 +986,7 @@ function buildPipWindowStyles(): string {
       margin: 0;
       background: #0d0c0a;
       overflow: hidden;
-      font-family: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+      font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
       color: #ece4d2;
     }
     #margin-pip-root {
@@ -1011,11 +1011,11 @@ function buildPipWindowStyles(): string {
       --margin-yt-bg: rgba(8, 8, 8, 0.75);
       --margin-yt-win-bg: rgba(8, 8, 8, 0);
       --margin-yt-shadow: none;
-      --margin-yt-font: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-      --margin-yt-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-      --margin-yt-trans-font: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-      --margin-yt-trans-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
-      --margin-sub-trans-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+      --margin-yt-font: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      --margin-yt-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      --margin-yt-trans-font: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      --margin-yt-trans-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+      --margin-sub-trans-font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
       --margin-yt-variant: normal;
       --margin-yt-scale-mult: 1;
       position: absolute;
@@ -1029,7 +1029,7 @@ function buildPipWindowStyles(): string {
       gap: 2px;
       pointer-events: none;
       text-align: center;
-      font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+      font-family: "YouTube Noto", Roboto, Arial, "PingFang SC", "Hiragino Sans GB", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
     }
     #margin-pip-subtitles[data-style-preset="youtube-native"] {
       font-family: var(--margin-yt-font-family, var(--margin-yt-font));

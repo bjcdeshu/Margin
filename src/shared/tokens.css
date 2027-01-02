@@ -39,8 +39,8 @@
   --motion-fast: 160ms;
   --motion-standard: 220ms;
   --ease-standard: cubic-bezier(0.2, 0.72, 0.2, 1);
-  --font-sans: "Segoe UI Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif;
-  --font-serif: Georgia, "Times New Roman", "Noto Serif SC", "Source Han Serif SC", serif;
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "MiSans", "HarmonyOS Sans SC", "Noto Sans SC", "Source Han Sans SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: Georgia, "Source Serif 4", "Noto Serif SC", "Source Han Serif SC", "Songti SC", "Times New Roman", serif;
   --font-mono: "Cascadia Code", "Geist Mono", Consolas, ui-monospace, monospace;
 }
 
